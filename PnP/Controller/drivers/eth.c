@@ -52,6 +52,8 @@ static bool ready = false;
 static uint8_t status = ETH_ERR_NOT_STARTED;
 static EthStats stats;
 static volatile uint32_t rx_overruns;
+static volatile bool dma_fault;	// fatal bus error, the DMA has stopped
+static uint8_t mac_addr[6];
 
 static void Wait(uint32_t ms) {
 	uint32_t t = Millis();
@@ -113,13 +115,78 @@ static void RingsInit() {
 	ETH->DMACRDTPR = (uint32_t)&rx_desc[RX_DESC - 1];
 }
 
+// Software reset. Only finishes if the PHY's 50MHz REF_CLK is coming in on PA1.
+static bool SoftReset() {
+	uint32_t t = Millis();
+	bool ok = true;
+
+	ETH->DMAMR |= ETH_DMAMR_SWR;
+	while (ETH->DMAMR & ETH_DMAMR_SWR) {
+		if (Millis() - t > 100) {
+			ok = false;
+			break;
+		}
+	}
+	// SWR resets the MAC registers, MDIO setup included
+	ETH->MACMDIOAR = ETH_MACMDIOAR_CR_DIV124;
+	ETH->MAC1USTCR = CLOCK_HCLK_HZ / 1000000 - 1;
+	return ok;
+}
+
+// MAC / MTL / DMA setup after a soft reset, then start
+static void Start(uint32_t speed_duplex) {
+	const uint8_t *mac = mac_addr;
+
+	// MAC: auto pad/CRC strip, speed/duplex until the link says otherwise. Checksums in software.
+	ETH->MACCR = ETH_MACCR_ACS | ETH_MACCR_CST | speed_duplex;
+	ETH->MACPFR = 0;	// our MAC + broadcast
+	ETH->MACA0HR = ((uint32_t)mac[5] << 8) | mac[4];
+	ETH->MACA0LR = ((uint32_t)mac[3] << 24) | ((uint32_t)mac[2] << 16) | ((uint32_t)mac[1] << 8) | mac[0];
+
+	// DMA / MTL: store and forward, 32 beat bursts, 4 word descriptors (DSL = 0)
+	ETH->DMASBMR = ETH_DMASBMR_AAL | ETH_DMASBMR_FB;
+	ETH->DMACCR &= ~ETH_DMACCR_DSL;
+	ETH->DMACTCR = (32 << ETH_DMACTCR_TPBL_Pos);
+	ETH->DMACRCR = (32 << ETH_DMACRCR_RPBL_Pos) | (ETH_MTU_FRAME << ETH_DMACRCR_RBSZ_Pos);
+	ETH->MTLTQOMR |= ETH_MTLTQOMR_TSF;
+	ETH->MTLRQOMR |= ETH_MTLRQOMR_RSF;
+
+	RingsInit();
+
+	ETH->DMACIER = ETH_DMACIER_NIE | ETH_DMACIER_RIE | ETH_DMACIER_AIE | ETH_DMACIER_RBUE | ETH_DMACIER_FBEE;
+
+	// Start (HAL_ETH_Start order)
+	ETH->MACCR |= ETH_MACCR_TE | ETH_MACCR_RE;
+	ETH->MTLTQOMR |= ETH_MTLTQOMR_FTQ;
+	ETH->DMACTCR |= ETH_DMACTCR_ST;
+	ETH->DMACRCR |= ETH_DMACRCR_SR;
+	ETH->DMACSR = ETH_DMACSR_TPS | ETH_DMACSR_RPS;
+}
+
+// A fatal bus error stops both DMAs for good, only a soft reset gets them going again.
+// From the main loop (EthRxPeek), not the ISR: it takes the rings away from under the driver.
+static void Recover() {
+	uint32_t speed_duplex = ETH->MACCR & (ETH_MACCR_FES | ETH_MACCR_DM);
+
+	NVIC_DisableIRQ(ETH_IRQn);
+	dma_fault = false;
+	stats.dma_resets++;
+	if (!SoftReset()) {
+		ready = false;
+		status = ETH_ERR_NO_REFCLK;
+		return;
+	}
+	Start(speed_duplex);
+	NVIC_EnableIRQ(ETH_IRQn);
+}
+
 bool EthInit(const uint8_t *mac) {
 	uint8_t a;
 	uint16_t id1, id2;
-	uint32_t t;
-	bool clock_ok = true;
+	bool clock_ok;
 
 	ready = false;
+	memcpy(mac_addr, mac, 6);
 
 	// PHY has been held in reset since BoardIoInit. Make sure its power-up time has passed
 	// (cold boot gets here quickly), give it a clean reset pulse, then wait for MDIO.
@@ -158,18 +225,7 @@ bool EthInit(const uint8_t *mac) {
 		Wait(2);
 	}
 
-	// Software reset. Only finishes if the PHY's 50MHz REF_CLK is coming in on PA1.
-	ETH->DMAMR |= ETH_DMAMR_SWR;
-	t = Millis();
-	while (ETH->DMAMR & ETH_DMAMR_SWR) {
-		if (Millis() - t > 100) {
-			clock_ok = false;
-			break;
-		}
-	}
-	// SWR resets the MAC registers, MDIO setup included
-	ETH->MACMDIOAR = ETH_MACMDIOAR_CR_DIV124;
-	ETH->MAC1USTCR = CLOCK_HCLK_HZ / 1000000 - 1;
+	clock_ok = SoftReset();
 
 	if (phy_addr < 0) {
 		status = clock_ok ? ETH_ERR_NO_PHY : ETH_ERR_NO_PHY_NO_CLK;
@@ -180,32 +236,11 @@ bool EthInit(const uint8_t *mac) {
 		return false;
 	}
 
-	// MAC: auto pad/CRC strip, 100M full duplex until the link says otherwise. Checksums in software.
-	ETH->MACCR = ETH_MACCR_ACS | ETH_MACCR_CST | ETH_MACCR_DM | ETH_MACCR_FES;
-	ETH->MACPFR = 0;	// our MAC + broadcast
-	ETH->MACA0HR = ((uint32_t)mac[5] << 8) | mac[4];
-	ETH->MACA0LR = ((uint32_t)mac[3] << 24) | ((uint32_t)mac[2] << 16) | ((uint32_t)mac[1] << 8) | mac[0];
-
-	// DMA / MTL: store and forward, 32 beat bursts, 4 word descriptors (DSL = 0)
-	ETH->DMASBMR = ETH_DMASBMR_AAL | ETH_DMASBMR_FB;
-	ETH->DMACCR &= ~ETH_DMACCR_DSL;
-	ETH->DMACTCR = (32 << ETH_DMACTCR_TPBL_Pos);
-	ETH->DMACRCR = (32 << ETH_DMACRCR_RPBL_Pos) | (ETH_MTU_FRAME << ETH_DMACRCR_RBSZ_Pos);
-	ETH->MTLTQOMR |= ETH_MTLTQOMR_TSF;
-	ETH->MTLRQOMR |= ETH_MTLRQOMR_RSF;
-
-	RingsInit();
-
-	ETH->DMACIER = ETH_DMACIER_NIE | ETH_DMACIER_RIE | ETH_DMACIER_AIE | ETH_DMACIER_RBUE | ETH_DMACIER_FBEE;
+	// 100M full duplex until the link says otherwise
+	dma_fault = false;
+	Start(ETH_MACCR_DM | ETH_MACCR_FES);
 	NVIC_SetPriority(ETH_IRQn, IRQ_PRIO_ETH);
 	NVIC_EnableIRQ(ETH_IRQn);
-
-	// Start (HAL_ETH_Start order)
-	ETH->MACCR |= ETH_MACCR_TE | ETH_MACCR_RE;
-	ETH->MTLTQOMR |= ETH_MTLTQOMR_FTQ;
-	ETH->DMACTCR |= ETH_DMACTCR_ST;
-	ETH->DMACRCR |= ETH_DMACRCR_SR;
-	ETH->DMACSR = ETH_DMACSR_TPS | ETH_DMACSR_RPS;
 
 	ready = true;
 	status = ETH_OK;
@@ -300,6 +335,7 @@ void EthTxSend(uint32_t len) {
 uint8_t *EthRxPeek(uint32_t *len) {
 	EthDesc *d;
 
+	if (ready && dma_fault) Recover();
 	while (ready) {
 		d = &rx_desc[rx_idx];
 		if (d->des3 & RDES3_OWN) return NULL;
@@ -333,9 +369,11 @@ void EthGetStats(EthStats *s) {
 	s->rx_overruns = rx_overruns;
 }
 
-// Only here to wake the main loop out of WFI. Frames are handled in NetTask().
+// Only here to wake the main loop out of WFI. Frames are handled in NetTask(), a fatal bus error
+// is recovered there too.
 void ETH_IRQHandler() {
 	uint32_t sr = ETH->DMACSR;
 	if (sr & ETH_DMACSR_RBU) rx_overruns++;
+	if (sr & ETH_DMACSR_FBE) dma_fault = true;
 	ETH->DMACSR = sr;
 }

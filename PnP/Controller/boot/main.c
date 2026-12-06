@@ -12,11 +12,22 @@ void JumpToApp() {
 	uint32_t sp = *(volatile uint32_t *)APP_BASE;
 	uint32_t pc = *(volatile uint32_t *)(APP_BASE + 4);
 
-	// Still in reset state apart from STEPPER_EN, which the app keeps: nothing to undo
+	// Still in reset state apart from STEPPER_EN and the coil pull-downs, which the app keeps: nothing to undo
 	SCB->VTOR = APP_BASE;
 	__set_MSP(sp);
 	((void (*)())pc)();
 	while (1);
+}
+
+// A flash word cut off half written (power lost mid erase / program) fails its ECC, and reading it
+// is a bus fault. AppValid() reads the app on every boot, so without this every boot faults and
+// only SWD gets it back. Reset and stay in the bootloader instead, the stay path doesn't read the
+// app area until a command does. BusFault isn't enabled, it ends up here too.
+void HardFault_Handler() {
+	BOOT_FLAG = BOOT_STAY;
+	while (BOOT_FLAG != BOOT_STAY); // make sure it landed, see BootToLoader()
+	__DSB();
+	NVIC_SystemReset();
 }
 
 int main(void) {
@@ -24,6 +35,7 @@ int main(void) {
 	bool led = false;
 
 	BoardStepperSafe(); // drivers off first, ENN has no pull-up
+	BoardCoilsSafe(); // PA15 (pump) comes out of reset pulled up
 	if (BOOT_FLAG != BOOT_STAY && AppValid(false)) JumpToApp();
 	BOOT_FLAG = 0;
 

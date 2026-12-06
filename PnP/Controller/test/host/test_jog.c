@@ -39,6 +39,7 @@ bool StepAxisIdle(uint32_t axis) { return StepFillAxisIdle(&g, axis); }
 uint64_t StepNow() { return g.tick; }
 int64_t StepPosition(uint32_t axis) { return g.axis[axis].position; }
 bool StepRunning() { return true; }
+bool TrigIdle() { return true; }
 uint8_t StepHalted() { return g.halted; }
 uint32_t Millis() { return (uint32_t)(g.tick / 1000); }
 

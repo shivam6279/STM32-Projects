@@ -3,6 +3,7 @@
 #include "board.h"
 #include "buttons.h"
 #include "boot.h"
+#include "capture.h"
 #include "clock.h"
 #include "console.h"
 #include "esp.h"
@@ -14,11 +15,13 @@
 #include "net.h"
 #include "jog.h"
 #include "pad.h"
+#include "probe.h"
 #include "scurve.h"
 #include "settings.h"
 #include "pwm.h"
 #include "stepgen.h"
 #include "tmc.h"
+#include "trigger.h"
 #include "uart.h"
 #include "usb.h"
 
@@ -32,6 +35,9 @@ uint8_t diags_info(char*);
 uint8_t diags_LED(char*);
 uint8_t diags_step(char*);
 void stepBench();
+bool machineBusy();
+void diagsKeepSafe();
+static void diagsBackground(uint8_t port);
 bool argFlag(char *cmd, const char *arg);
 uint8_t diags_move(char*);
 uint8_t diags_pos(char*);
@@ -49,6 +55,7 @@ uint8_t diags_esp(char*);
 uint8_t diags_pad(char*);
 uint8_t diags_home(char*);
 uint8_t diags_config(char*);
+uint8_t diags_trig(char*);
 void printDiagsMenu();
 
 typedef uint8_t (*diags_function)(char*);
@@ -73,6 +80,7 @@ const diags_menu_item diags_list[] = {
 	{ .name = "Coil driver PWM outputs",	.cmd = "pwm",	.func = diags_pwm	},
 	{ .name = "Button inputs",			.cmd = "btn",	.func = diags_btn	},
 	{ .name = "Pressure sensors",		.cmd = "press",	.func = diags_press	},
+	{ .name = "Camera triggers",		.cmd = "trig",	.func = diags_trig	},
 	{ .name = "Ethernet",				.cmd = "eth",	.func = diags_eth	},
 	{ .name = "Stepper drivers (TMC2209 UART)",	.cmd = "tmc",	.func = diags_tmc	},
 	{ .name = "ESP32: reset, bootloader, UART bridge",	.cmd = "esp",	.func = diags_esp	},
@@ -82,6 +90,7 @@ const diags_menu_item diags_list[] = {
 
 unsigned char diags_list_len = sizeof(diags_list) / sizeof(diags_list[0]);
 
+#define CAN_MON_PER_POLL 16	// frames printed per DiagsPoll, per bus
 bool can_mon = false;
 bool btn_mon = false;
 
@@ -125,9 +134,10 @@ void DiagsPoll() {
 
 	if (can_mon) {
 		CanFrame f;
-		uint8_t b, j;
+		uint8_t b, j, n;
 		for (b = 0; b < CAN_BUSES; b++) {
-			while (CanRead(b, &f)) {
+			// A few per pass: a busy bus can bring frames in faster than a port prints them
+			for (n = 0; n < CAN_MON_PER_POLL && CanRead(b, &f); n++) {
 				printf("CAN%d %s %0*" PRIX32 " [%d]", b + 1, f.fd ? (f.brs ? "FD+BRS" : "FD") : "classic", f.ext ? 8 : 3, f.id, f.len);
 				for (j = 0; j < f.len; j++) printf(" %02X", f.data[j]);
 				printf("\n");
@@ -168,7 +178,8 @@ uint8_t diags_step(char *cmd) {
 	const char *faults[] = { "none", "underrun", "dma error", "stopped", "driver fault (DIAG)" };
 
 	const char help_str[] = "\
-step <drv> <steps> [steps/s] : that many STEP pulses on driver 0-7, - = DIR low. Default 1000/s. Turns the drivers on\n\
+step <drv> <steps> [steps/s] : that many STEP pulses on driver 0-7, - = DIR low. Default 1000/s. Turns the drivers on.\n\
+  One driver only: on a ganged axis (Y on 0 + 1) the other side stays put and the gantry racks\n\
 step : status (drivers, dry run, fault, every axis)\n\
 en : drivers on (checks every TMC2209 has its settings and no fault first)\n\
 off : drivers off. If anything is moving it stops, like stop\n\
@@ -233,7 +244,11 @@ isr : worst refill time since the last isr\n";
 		return true;
 	}
 	if (argFlag(cmd, "off") && !argFlag(cmd, "dry")) {
-		if (MotionIdle()) {
+		if (JogActive()) {
+			// Jog counts steps as it goes: with the drivers off they'd never happen
+			StepAbort();
+			printf("Pad / jog had the axes: stopped, drivers off. step recover to go again\n");
+		} else if (MotionIdle()) {
 			BoardStepperEnable(false);
 			printf("Drivers off\n");
 		} else {
@@ -271,12 +286,18 @@ isr : worst refill time since the last isr\n";
 		return true;
 	}
 	if (argFlag(cmd, "dry")) {
-		bool on = !argFlag(cmd, "off");
-		if (!StepDryRun(on)) {
+		bool on = !argFlag(cmd, "off"), was = StepDry();
+		if (!StepRunning()) {
+			printf("Stopped (%s), step recover first\n", faults[StepFault() < 5 ? StepFault() : 0]);
+			return false;
+		}
+		if (machineBusy() || !MotionIdle() || !StepDryRun(on)) {
 			printf("Axes are moving, try again when idle\n");
 			return false;
 		}
-		printf("Dry run %s: STEP/DIR pins %s\n", on ? "on" : "off", on ? "don't move" : "are live");
+		MotionSync(); // positions are back where they were before dry run went on
+		printf("Dry run %s: STEP/DIR pins %s%s\n", on ? "on" : "off", on ? "don't move" : "are live",
+			was && !on ? ", positions back to where they were before dry run" : "");
 		return true;
 	}
 
@@ -315,10 +336,12 @@ bool benchFeed(const StepSegment *segs, uint32_t nseg, uint32_t count, uint64_t 
 			if (done[ax] < count) all = 0;
 		}
 		UsbTask();
+		diagsKeepSafe();
 		if (StepFault() != STEP_OK || Millis() - start > 20000) return false;
 	} while (!all);
 	while (!MotionIdle()) {
 		UsbTask();
+		diagsKeepSafe();
 		if (StepFault() != STEP_OK) return false;
 	}
 	*t = base[0];
@@ -326,18 +349,26 @@ bool benchFeed(const StepSegment *segs, uint32_t nseg, uint32_t count, uint64_t 
 }
 
 // Worst case refill time with all 8 axes busy, DMA pointed at a dummy word so nothing moves
+// Pad jog, homing or a probe has the axes, even with nothing queued right now
+bool machineBusy() {
+	return JogActive() || HomeBusy() || ProbeBusy();
+}
+
 void stepBench() {
 	StepSegment segs[SCURVE_PHASES];
 	SCurve sc;
 	uint32_t n, ax;
 	uint64_t t;
-	bool ok;
+	bool ok, was = StepDry();
 
-	if (!MotionIdle()) {
+	if (!StepRunning()) {
+		printf("Stopped, step recover first\n");
+		return;
+	}
+	if (machineBusy() || !MotionIdle() || !StepDryRun(true)) {
 		printf("Axes are moving, try again when idle\n");
 		return;
 	}
-	StepDryRun(true);
 	printf("Dry run: DMA -> dummy, STEP/DIR pins don't move\n");
 
 	// 1: constant 333kHz on all 8 axes (2.7M steps/s), 20 x 20000 steps out and back
@@ -360,8 +391,14 @@ void stepBench() {
 	for (ax = 0; ax < STEP_AXES; ax++) {
 		if (StepLate(ax)) printf("Driver %" PRIu32 ": %" PRIu32 " late segments\n", ax, StepLate(ax));
 	}
-	StepDryRun(false);
-	printf("Back on the pins\n");
+	if (was) {
+		printf("Staying in dry run, it was on before\n");
+	} else if (StepDryRun(false)) {
+		printf("Back on the pins\n");
+	} else {
+		printf("Still in dry run (%s), step recover then step dry off\n", StepRunning() ? "busy" : "stopped");
+	}
+	MotionSync();
 }
 
 // "move X10 Y-2.5 F200": absolute move in mm, F = feed in mm/s (default 50). -r = relative
@@ -381,8 +418,13 @@ uint8_t diags_move(char *cmd) {
 			p += 2;
 			continue;
 		}
-		char c = *p >= 'a' && *p <= 'z' ? *p - 32 : *p;
-		float v = strtof(p + 1, &p);
+		char c = *p >= 'a' && *p <= 'z' ? *p - 32 : *p, *num = p + 1;
+		float v = strtof(num, &p);
+		if (p == num) {
+			// "move Z" would be Z0: strtof gives 0 for no number
+			printf("%c needs a number\n", c);
+			return false;
+		}
 		if (c == 'F') {
 			feed = v;
 			continue;
@@ -465,6 +507,7 @@ uint32_t canXfer(uint8_t tx, uint8_t rx, uint32_t n) {
 	while (CanRead(rx, &g)); // flush
 	for (i = 0; i < n; i++) {
 		canTestFrame(&f, i);
+		diagsBackground(ConsoleOutMask()); // n has no limit: the machine keeps running meanwhile
 		t = Millis();
 		while (!CanSend(tx, &f)) {
 			if (Millis() - t > 50) break;
@@ -598,19 +641,28 @@ pwm off : all off\n";
 		}
 		printf("%d Hz\n", PWM_FREQ);
 	} else if (strncmp(p, "on", 2) == 0 && p[2] == ' ') {
-		ch = strtoul(p + 2, NULL, 10);
-		if (ch >= PWM_CHANNELS) {
+		char *num = p + 2, *end;
+		while (*num == ' ') num++;
+		ch = strtoul(num, &end, 10);
+		if (end == num || ch >= PWM_CHANNELS) { // "pwm on " alone isn't PWM1
 			fputs(help_str, stdout);
 			return false;
 		}
 		PwmOn(ch);
 		printf("PWM%d: on, %s %.1f%%\n", ch + 1, states[PwmState(ch)], (double)(PwmGet(ch) * 100));
 	} else if (strncmp(p, "profile", 7) == 0) {
-		ch = strtoul(p + 7, &p, 10);
-		strike = strtof(p, &p);
-		ms = strtol(p, &p, 10);
-		hold = strtof(p, NULL);
-		if (ch >= PWM_CHANNELS || strike < 0 || strike > 100 || ms < 0 || ms > 60000 || hold < 0 || hold > 100) {
+		// All four or nothing: missing ones read as 0, and all 0 = no profile, so PwmOn would run it at 100%
+		char *a = p + 7, *b;
+		bool got = true;
+		ch = strtoul(a, &b, 10);
+		got &= b != a;
+		strike = strtof(a = b, &b);
+		got &= b != a;
+		ms = strtol(a = b, &b, 10);
+		got &= b != a;
+		hold = strtof(a = b, &b);
+		got &= b != a;
+		if (!got || ch >= PWM_CHANNELS || strike < 0 || strike > 100 || ms < 0 || ms > 60000 || hold < 0 || hold > 100) {
 			fputs(help_str, stdout);
 			return false;
 		}
@@ -702,17 +754,48 @@ uint32_t argChannels(char *cmd, uint8_t count) {
 	return mask;
 }
 
-// Wait out one stream period, keeping USB and the buttons running. True if 'x' was typed.
+// The main loop while a diags command blocks it (streams, homing), all but this command's own port:
+// the other G-code ports, ethernet, driver faults (drivers off), homing / probe, coil strike -> hold,
+// and the pad (jog keeps following the sticks). Their messages go to every port, like from main.
+static void diagsBackground(uint8_t port) {
+	uint8_t mask = ConsoleOutMask();
+
+	UsbTask();
+	NetTask();
+	ButtonsTask();
+	ConsoleOut((1 << CON_PORTS) - 1);
+	ConsoleService(port);
+	PadTask();
+	HomeTask();
+	ProbeTask();
+	TmcTask();
+	PwmTask();
+	CaptureTask();
+	ConsoleOut(mask);
+}
+
+// For tests that own a peripheral the background would use (ethernet loopback, step bench): no ports
+// or network, but driver faults, coil strike -> hold, homing / probe stops still get handled
+void diagsKeepSafe() {
+	ButtonsTask();
+	HomeTask();
+	ProbeTask();
+	TmcTask();
+	PwmTask();
+}
+
+// Wait out one stream period, with the rest of the machine running. True if 'x' was typed, or the
+// port went away (terminal closed, client dropped): nobody is left to type the x then.
 bool streamWait(uint32_t start, uint32_t period_ms) {
+	uint8_t port = ConsoleOutMask();
 	int c;
 	do {
-		UsbTask();
-		ButtonsTask();
-		PadTask(); // jog keeps following the sticks while streaming
+		diagsBackground(port);
 		// only the port that started the stream: the other one may be a G-code host
 		while ((c = ConsoleReadChar()) >= 0) {
 			if (c == 'x') return true;
 		}
+		if (!ConsoleUp(port)) return true;
 	} while (Millis() - start < period_ms);
 	return false;
 }
@@ -817,6 +900,10 @@ start / stop : leave the ADC converting continuously, or stop it\n";
 		return true;
 	}
 	if (argFlag(cmd, "stop")) {
+		if (ProbeBusy()) {
+			printf("A probe (G38.2) is using it, not stopping\n");
+			return false;
+		}
 		AdcStop();
 		printf("ADC stopped\n");
 		return true;
@@ -838,7 +925,7 @@ start / stop : leave the ADC converting continuously, or stop it\n";
 
 	if (argFlag(cmd, "-s")) {
 		if (!streamPeriod(cmd, &period)) {
-			if (!was_running) AdcStop();
+			if (!was_running && !ProbeBusy()) AdcStop();
 			return false;
 		}
 		first = true;
@@ -869,7 +956,8 @@ start / stop : leave the ADC converting continuously, or stop it\n";
 		}
 	}
 
-	if (!was_running) AdcStop();
+	// A probe started on another port while this streamed has the ADC now
+	if (!was_running && !ProbeBusy()) AdcStop();
 	return true;
 }
 
@@ -902,6 +990,8 @@ uint32_t ethLoopTest(uint32_t n) {
 	while ((rx = EthRxPeek(&rlen)) != NULL) EthRxRelease();
 
 	for (i = 0; i < n; i++) {
+		UsbTask();
+		diagsKeepSafe(); // not NetTask, it would eat the loopback frames
 		len = 60 + (i * 37) % 1455; // 60..1514 bytes
 		t = Millis();
 		while ((tx = EthTxBuffer()) == NULL) {
@@ -1033,7 +1123,6 @@ loop [n] : n raw frames through the PHY loopback, no cable needed\n";
 			EthGetStats(&s);
 			printf("%d, %d, %d, %" PRIu32 ", %" PRIu32 ", %" PRIu32 "\n", l.up, l.speed, l.full_duplex, s.rx_frames, s.tx_frames, s.rx_errors);
 			if (streamWait(t, period)) return true;
-			NetTask();
 		}
 	}
 
@@ -1091,12 +1180,16 @@ void DiagsEspTask() {
 		esp_line[esp_line_len] = '\0';
 		esp_line_len = 0;
 		if (strcmp(esp_line, "!boot") == 0) {
-			if (!MotionIdle()) {
+			// Stopped by a fault = not moving, even with the queue still full
+			if (StepRunning() && !MotionIdle()) {
 				EspWrite("!busy\n", 6);
 				continue;
 			}
 			EspWrite("!ok\n", 4);
-			while (!EspTxIdle());
+			{
+				uint32_t t = Millis();
+				while (!EspTxIdle() && Millis() - t < 20);
+			}
 			diags_boot("");
 		}
 	}
@@ -1125,7 +1218,7 @@ bool espQuery(const char *q, uint32_t timeout_ms) {
 	EspWrite(q, strlen(q));
 	EspWrite("\n", 1);
 	while (Millis() - t < timeout_ms) {
-		UsbTask();
+		diagsBackground(ConsoleOutMask()); // a scan takes up to 10 s
 		while ((c = EspCtlReadChar()) >= 0) {
 			if (c == '\r') continue;
 			if (c != '\n') {
@@ -1392,6 +1485,49 @@ Nothing for 150ms = treated as gone (sticks centred, all let go). Pairing: esp p
 	return true;
 }
 
+// ---- Camera triggers ----
+
+uint8_t diags_trig(char *cmd) {
+	const char help_str[] = "\
+trig : pulse settings and what's queued\n\
+trig fire <0|1> : one pulse on that camera now (scope / camera check)\n\
+Captures at points of a move are G-code: M240 then G0 / G1 / G2 / G3. Pulse width / level / end slack: M241 W<us> H<0|1> S<mm>\n";
+	char *p = cmd + 4;
+	uint8_t c;
+
+	if (argFlag(cmd, "-h") || argFlag(cmd, "--help")) {
+		fputs(help_str, stdout);
+		return true;
+	}
+	while (*p == ' ') p++;
+	if (strncmp(p, "fire", 4) == 0) {
+		p += 4;
+		while (*p == ' ') p++;
+		if (*p != '0' && *p != '1') {
+			fputs(help_str, stdout);
+			return false;
+		}
+		if (!TrigIdle()) {
+			printf("Captures are queued, try again when they're done\n");
+			return false;
+		}
+		TrigFire(*p - '0');
+		printf("Camera %c: %u us pulse, active %s\n", *p, trig_config.width_us, trig_config.active_high ? "high" : "low");
+		return true;
+	}
+	if (*p) {
+		fputs(help_str, stdout);
+		return false;
+	}
+	printf("Pulse: %u us, active %s (M241). Captures on one camera at least %" PRIu32 " us apart\n", trig_config.width_us,
+		trig_config.active_high ? "high" : "low", CaptureGapUs());
+	for (c = 0; c < TRIG_CAMS; c++) {
+		printf("Camera %u (%s): %" PRIu32 " of %d queued\n", c, c == 0 ? "TRIGGER1, PB7, TIM4_CH2" : "TRIGGER2, PC8, TIM8_CH3", TRIG_QUEUE - TrigFree(c), TRIG_QUEUE);
+	}
+	printf("%s\n", TrigIdle() ? "Idle" : "Busy");
+	return true;
+}
+
 // ---- Settings storage ----
 
 uint8_t diags_config(char *cmd) {
@@ -1475,17 +1611,22 @@ static void homeTable() {
 	}
 }
 
-// Until homing is done, keeping USB going. 'x' stops it
+// Until homing is done, with the rest of the machine running. 'x' stops it, so does the port going away
 static bool homeWait() {
+	uint8_t port = ConsoleOutMask();
+	bool gone = false;
 	int c;
 	while (HomeBusy()) {
-		UsbTask();
-		HomeTask();
+		diagsBackground(port);
 		while ((c = ConsoleReadChar()) >= 0) {
 			if (c == 'x') {
 				HomeAbort();
 				printf("Stopping\n");
 			}
+		}
+		if (!gone && !ConsoleUp(port)) {
+			gone = true;
+			HomeAbort();
 		}
 	}
 	return HomeResult() == HOME_OK;
@@ -1655,6 +1796,12 @@ static bool homeSg(int8_t a, float mm) {
 	}
 	printf("\n");
 	while (!MotionIdle()) {
+		// A fault leaves the queue full, it would never go idle
+		if (!StepRunning()) {
+			printf("Stopped by a fault. step recover, then step en\n");
+			stopped = true;
+			break;
+		}
 		t = Millis();
 		s = t - t0;
 		printf("%" PRIu32, s);
@@ -1928,6 +2075,9 @@ uint8_t tmcFaults(char *cmd, uint8_t mask) {
 		any = true;
 	}
 	if (!any) printf("No faults\n");
+	for (d = 0; d < TMC_DRIVERS; d++) {
+		if (TmcGlitches(d)) printf("DIAG blips (high, low again before the interrupt, ignored): %d (%s) %" PRIu32 "\n", d, MotionDriverName(d), TmcGlitches(d));
+	}
 	return true;
 }
 
@@ -1977,7 +2127,7 @@ uint8_t tmcSet(char **w) {
 		printf("tmc set <list|all> <run|hold|ustep|interp|mode> <value>\n");
 		return false;
 	}
-	if (!MotionIdle()) {
+	if (machineBusy() || !MotionIdle()) {
 		printf("Motion running, try again when idle\n");
 		return false;
 	}
@@ -2109,11 +2259,17 @@ reg <drv> <reg> [value] : read a register, or write it if value is given\n";
 			return false;
 		}
 		for (d = 0; d < TMC_DRIVERS; d++) {
+			bool was_reset;
 			if (!((mask >> d) & 1)) continue;
-			e = TmcWrite(d, TMC_GSTAT, TMC_GSTAT_RESET | TMC_GSTAT_DRV_ERR | TMC_GSTAT_UV_CP);
+			// reset = the driver lost power and is back at its defaults. That flag is the only thing
+			// that gets it set up again, so clearing it sets it up here
+			e = TmcRead(d, TMC_GSTAT, &gstat);
+			was_reset = e == TMC_OK && (gstat & TMC_GSTAT_RESET);
+			if (e == TMC_OK) e = TmcWrite(d, TMC_GSTAT, TMC_GSTAT_RESET | TMC_GSTAT_DRV_ERR | TMC_GSTAT_UV_CP);
 			if (e == TMC_OK) e = TmcRead(d, TMC_GSTAT, &gstat);
 			if (e == TMC_OK) printf("Driver %d: GSTAT now 0x%" PRIX32 "%s\n", d, gstat & 7, gstat & TMC_GSTAT_UV_CP ? " (uv_cp isn't latched, it's still there)" : "");
 			else printf("Driver %d: %s\n", d, TmcError(e));
+			if (was_reset) printf("Driver %d: had been reset, setup: %s\n", d, TmcError(TmcSetup(d)));
 		}
 		return true;
 	}
@@ -2134,6 +2290,11 @@ reg <drv> <reg> [value] : read a register, or write it if value is given\n";
 		mask = w[2] ? tmcList(w[2]) : (1 << TMC_DRIVERS) - 1;
 		if (mask == 0) {
 			printf("Bad driver list\n");
+			return false;
+		}
+		// Run current, TCOOLTHRS = 0: under a homing seek that turns StallGuard off
+		if (machineBusy() || !MotionIdle()) {
+			printf("Motion / homing / probing running, try again when idle\n");
 			return false;
 		}
 		for (d = 0; d < TMC_DRIVERS; d++) {
@@ -2161,7 +2322,7 @@ reg <drv> <reg> [value] : read a register, or write it if value is given\n";
 	}
 
 	if (w[1] && strcmp(w[1], "map") == 0) {
-		if (!MotionIdle()) {
+		if (machineBusy() || !MotionIdle()) {
 			printf("Motion running, try again when idle\n");
 			return false;
 		}
@@ -2194,9 +2355,17 @@ reg <drv> <reg> [value] : read a register, or write it if value is given\n";
 			return false;
 		}
 		if (w[4]) {
+			uint32_t gstat = 0;
+			if (machineBusy() || !MotionIdle()) {
+				printf("Motion / homing / probing running, no writes until idle\n");
+				return false;
+			}
 			v = strtoul(w[4], NULL, 0);
+			if (reg == TMC_GSTAT && (v & TMC_GSTAT_RESET) && TmcRead(d, TMC_GSTAT, &gstat) != TMC_OK) gstat = 0;
 			e = TmcWrite(d, reg, v);
 			printf("Write 0x%02X = 0x%08" PRIX32 ": %s\n", reg, v, TmcError(e));
+			// Same as tmc clear: a cleared reset flag would hide a driver back at its defaults
+			if (e == TMC_OK && (gstat & TMC_GSTAT_RESET)) printf("Driver %d: had been reset, setup: %s\n", d, TmcError(TmcSetup(d)));
 		} else {
 			e = TmcRead(d, reg, &v);
 			if (e == TMC_OK) printf("0x%02X = 0x%08" PRIX32 "\n", reg, v);
@@ -2261,7 +2430,7 @@ invert <drv> <0|1> : flip driver 0-7's DIR so + goes the axis' + way (X right, Y
 			fputs(help_str, stdout);
 			return false;
 		}
-		if (!MotionIdle()) {
+		if (machineBusy() || !MotionIdle()) {
 			printf("Motion running, try again when idle\n");
 			return false;
 		}

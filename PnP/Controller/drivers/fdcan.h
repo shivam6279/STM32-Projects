@@ -7,6 +7,7 @@
 // FDCAN1 (PB8 RX / PB9 TX) and FDCAN2 (PB5 RX / PB6 TX), TJA1051TK/3 transceivers.
 // CAN FD, 1 Mbit/s nominal, 5 Mbit/s data (TJA1051 is rated to 5 Mbit/s in the FD fast phase).
 // RX: everything goes to FIFO0, the ISR copies it into a software queue. TX: TX FIFO.
+// Bus off recovers by itself (the ISR clears INIT, the core waits out the 129 x 11 bits).
 
 #define CAN_BUSES	2
 

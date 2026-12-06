@@ -9,6 +9,8 @@
 #include "pwm.h"
 #include "stepgen.h"
 #include "tmc.h"
+#include "capture.h"
+#include "trigger.h"
 #include "stm32h7xx.h"
 
 #include <stddef.h>
@@ -31,13 +33,17 @@ typedef struct {
 	float pad_xy, pad_xy_fast, pad_z;
 	PwmProfile pwm[PWM_CHANNELS];	// layout 3
 	HomeSwitch home_sw[MOTION_AXES];	// layout 4
-	ProbeConfig probe;				// layout 5, keep it last (LAYOUT4_SIZE)
+	ProbeConfig probe;				// layout 5
+	TrigConfig trig;				// layout 6
+	float cap_slack;				// layout 7, keep it last (LAYOUT6_SIZE)
 } Settings;
 
 // Older layouts are this one cut short: still loaded, what they don't have comes from the defaults
 #define LAYOUT2_SIZE	offsetof(Settings, pwm)
 #define LAYOUT3_SIZE	offsetof(Settings, home_sw)
 #define LAYOUT4_SIZE	offsetof(Settings, probe)
+#define LAYOUT5_SIZE	offsetof(Settings, trig)
+#define LAYOUT6_SIZE	offsetof(Settings, cap_slack)
 
 // First flash word of a slot, written last: a slot without a good header is never loaded
 typedef struct {
@@ -129,7 +135,7 @@ static bool Blank(const uint32_t *w, uint32_t n) {
 
 static bool Good(const uint32_t *w) {
 	const Header *h = (const Header *)w;
-	bool layout = (h->layout == SETTINGS_LAYOUT && h->size == sizeof(Settings)) || (h->layout == 2 && h->size == LAYOUT2_SIZE) || (h->layout == 3 && h->size == LAYOUT3_SIZE) || (h->layout == 4 && h->size == LAYOUT4_SIZE);
+	bool layout = (h->layout == SETTINGS_LAYOUT && h->size == sizeof(Settings)) || (h->layout == 2 && h->size == LAYOUT2_SIZE) || (h->layout == 3 && h->size == LAYOUT3_SIZE) || (h->layout == 4 && h->size == LAYOUT4_SIZE) || (h->layout == 5 && h->size == LAYOUT5_SIZE) || (h->layout == 6 && h->size == LAYOUT6_SIZE);
 	return h->magic == MAGIC && layout && h->hcrc == Crc(h, sizeof(Header) - 4) && h->crc == Crc(&w[HDR_WORDS], h->size);
 }
 
@@ -166,12 +172,18 @@ static void Gather(Settings *s) {
 	memcpy(s->pwm, pwm_profiles, sizeof(s->pwm));
 	memcpy(s->home_sw, home_switch, sizeof(s->home_sw));
 	s->probe = probe_config;
+	s->trig = trig_config;
+	s->cap_slack = capture_slack;
 }
 
 // At boot TmcTask does the driver setup. Later every driver gets its new config now
 static void Apply(const Settings *s, bool boot) {
+	float pos[MOTION_AXES];
 	uint8_t d, n = 0;
 
+	// Nothing moves: the mm positions stay. Re-read from the step counts they'd jump with a new DIR
+	// invert (counts flip sign), driver mapping (another driver's count) or microsteps
+	for (d = 0; d < MOTION_AXES; d++) pos[d] = MotionPosition(d);
 	memcpy(motion_axes, s->axes, sizeof(s->axes));
 	motion_invert = s->invert;
 	motion_accel = s->accel;
@@ -184,8 +196,12 @@ static void Apply(const Settings *s, bool boot) {
 	memcpy(pwm_profiles, s->pwm, sizeof(s->pwm));
 	memcpy(home_switch, s->home_sw, sizeof(s->home_sw));
 	probe_config = s->probe;
-	MotionSync(); // steps/mm may have changed, positions are counted in steps
-	if (boot) return;
+	trig_config = s->trig;
+	capture_slack = s->cap_slack;
+	TrigApply();
+	MotionSync();
+	if (boot) return; // nothing to keep yet
+	for (d = 0; d < MOTION_AXES; d++) MotionSetPosition(d, pos[d]);
 	for (d = 0; d < TMC_DRIVERS; d++) {
 		if (TmcSetup(d) == TMC_OK) n++;
 	}
@@ -194,8 +210,17 @@ static void Apply(const Settings *s, bool boot) {
 
 // The good save in buf: an older layout's missing fields are the defaults
 static const Settings *Saved() {
+	const Header *h = (const Header *)buf;
+	uint8_t i;
+
 	saved = defaults;
-	memcpy(&saved, &buf[HDR_WORDS], ((const Header *)buf)->size);
+	memcpy(&saved, &buf[HDR_WORDS], h->size);
+	// Y moved from drivers 6 + 7 to 0 + 1 (2026-10-31) without a layout bump. Layouts 2 and 3 can
+	// be from before that: the driver mapping and DIR invert stay the built in ones
+	if (h->layout < 4) {
+		for (i = 0; i < MOTION_AXES; i++) saved.axes[i].drivers = defaults.axes[i].drivers;
+		saved.invert = defaults.invert;
+	}
 	return &saved;
 }
 
@@ -382,6 +407,9 @@ static void Diff(const Settings *a, const Settings *b) {
 		DiffF("Probe", "L z min", x->z_lo, y->z_lo);
 		DiffF("Probe", "H z max", x->z_hi, y->z_hi);
 	}
+	DiffI("Trigger", "width us (M241 W)", a->trig.width_us, b->trig.width_us);
+	DiffI("Trigger", "active high (M241 H)", a->trig.active_high, b->trig.active_high);
+	DiffF("Trigger", "capture end slack mm (M241 S)", a->cap_slack, b->cap_slack);
 }
 
 uint16_t SettingsDiff(bool vs_defaults, bool print) {

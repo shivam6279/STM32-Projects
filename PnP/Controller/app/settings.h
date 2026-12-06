@@ -18,7 +18,7 @@
 // generator around it (a write is ~ms, an erase ~1s, USB / UART can hiccup during that).
 
 #define SETTINGS_SLOT	1024
-#define SETTINGS_LAYOUT	5		// bump whenever the saved struct changes. 2: HomeAxis.pre, 3: coil profiles, 4: homing switches, 5: probe defaults
+#define SETTINGS_LAYOUT	7		// bump whenever the saved struct changes. 2: HomeAxis.pre, 3: coil profiles, 4: homing switches, 5: probe defaults, 6: camera trigger pulse, 7: capture end slack
 
 #define SET_OK		0
 #define SET_BUSY	1	// motion, jog, homing or pad mode running

@@ -52,6 +52,13 @@ uint32_t SCurveSegmentsPart(const SCurve *s, double p0, double steps, bool dir, 
 // State at the start of phase 'phase' (0..SCURVE_PHASES): u, velocity, ticks from the start
 void SCurveAt(const SCurve *s, uint32_t phase, double *u, double *v, uint32_t *t);
 
+// Ticks from the start (fractional) at which the path reaches u (0..1). u(t) never goes backwards,
+// so it's unique except where the speed is 0 (the very start / end): the earliest time is returned
+double SCurveTimeAt(const SCurve *s, double u);
+
+// Position and velocity (normalized) at 'ticks' from the start, any time (clamped to the move)
+void SCurveEval(const SCurve *s, double t, double *u, double *v);
+
 // Segments with a non zero duration from phase 'phase' on
 uint32_t SCurvePhasesFrom(const SCurve *s, uint32_t phase);
 

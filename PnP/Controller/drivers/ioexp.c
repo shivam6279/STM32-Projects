@@ -26,12 +26,18 @@ bool IoExpInit() {
 }
 
 bool IoExpLow(uint8_t pin, bool low) {
-	if (pin >= IOEXP_PINS) return false;
-	if (low) config &= ~(1 << pin);
-	else config |= 1 << pin;
+	uint16_t c = config;
+	bool ok;
 
-	if (pin < 8) return WriteReg(REG_CONFIG0, config & 0xFF);
-	return WriteReg(REG_CONFIG1, config >> 8);
+	if (pin >= IOEXP_PINS) return false;
+	if (low) c &= ~(1 << pin);
+	else c |= 1 << pin;
+
+	// Only keep the new bit once the chip has it, else a later write pushes it
+	if (pin < 8) ok = WriteReg(REG_CONFIG0, c & 0xFF);
+	else ok = WriteReg(REG_CONFIG1, c >> 8);
+	if (ok) config = c;
+	return ok;
 }
 
 bool IoExpIsLow(uint8_t pin) {

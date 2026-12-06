@@ -5,7 +5,8 @@ static void PinConfig(GPIO_TypeDef *port, uint32_t pin, uint32_t mode, uint32_t 
 
 	port->OTYPER = (port->OTYPER & ~(1 << pin)) | (otype << pin);
 	port->OSPEEDR = (port->OSPEEDR & ~(3 << (pin * 2))) | (speed << (pin * 2));
-	port->PUPDR &= ~(3 << (pin * 2)); // no pulls anywhere in the sheet
+	// No pulls anywhere in the sheet, except the coil gates keep BoardCoilsSafe's pull-down
+	port->PUPDR = (port->PUPDR & ~(3 << (pin * 2))) | ((mode == PIN_MODE_PARK_LOW ? 2u : 0u) << (pin * 2));
 
 	if (mode == PIN_MODE_AF) {
 		port->AFR[pin >> 3] = (port->AFR[pin >> 3] & ~(0xF << ((pin & 7) * 4))) | (af << ((pin & 7) * 4));
@@ -38,6 +39,24 @@ void BoardStepperSafe() {
 	RCC->AHB4ENR |= RCC_AHB4ENR_GPIOAEN << PIN_STEPPER_EN_PORT_IDX;
 	(void)RCC->AHB4ENR;
 	PinConfig(PIN_STEPPER_EN_PORT, PIN_STEPPER_EN_NUM, PIN_MODE_OUT, 0, PIN_OT_PP, PIN_SPEED_MED, STEPPER_EN_ACTIVE_LOW);
+}
+
+// Coil driver gates (PWM1-8, the only PARK_LOW pins). Out of reset most are analog / floating, but
+// PWM5 (PA15, pump) is JTDI with the internal pull-up on and PWM1 (PB3) is JTDO. Pull-down inputs
+// until BoardIoInit parks them low, so the pump doesn't blip on every reset. Same place as
+// BoardStepperSafe: bootloader first thing, before the app jump and the slow clock setup
+void BoardCoilsSafe() {
+	RCC->AHB4ENR |= RCC_AHB4ENR_GPIOAEN | RCC_AHB4ENR_GPIOBEN | RCC_AHB4ENR_GPIOCEN | RCC_AHB4ENR_GPIODEN | RCC_AHB4ENR_GPIOEEN;
+	(void)RCC->AHB4ENR;
+
+	// Pull-down before input mode, analog mode ignores PUPDR
+#define PIN_SAFE(id, port, pin, mode, af, otype, speed) \
+	if (mode == PIN_MODE_PARK_LOW) { \
+		GPIO##port->PUPDR = (GPIO##port->PUPDR & ~(3 << (pin * 2))) | (2 << (pin * 2)); \
+		GPIO##port->MODER &= ~(3 << (pin * 2)); \
+	}
+	PINS_TABLE(PIN_SAFE)
+#undef PIN_SAFE
 }
 
 void BoardIoInit() {

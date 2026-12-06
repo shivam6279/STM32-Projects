@@ -24,5 +24,7 @@ void ConsoleOut(uint8_t mask);		// where printf goes, bit per port
 uint8_t ConsoleOutMask();
 int ConsoleReadChar();				// from the port(s) being served, -1 if nothing (for diags streaming)
 bool ConsoleBridge();				// port being served -> ESP bridge
+void ConsoleService(uint8_t busy);	// G-code ports except 'busy', while diags blocks the main loop
+bool ConsoleUp(uint8_t mask);		// false if one of these ports has gone (closed / dropped / replaced)
 
 #endif

@@ -16,7 +16,7 @@ bool EspReset(bool download);		// pulse EN. download: BOOT held low through it =
 
 // esp_uart.c, bootloader uses this too
 void EspUartInit(uint32_t baud);
-void EspBaud(uint32_t baud);		// waits for TX to finish first
+void EspBaud(uint32_t baud);		// waits for TX to finish first (up to 500ms), drops what didn't go
 uint32_t EspGetBaud();
 uint32_t EspWrite(const char *buf, uint32_t len);	// doesn't wait, returns how much fit
 uint32_t EspTxRoom();

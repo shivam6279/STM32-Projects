@@ -3,6 +3,7 @@
 #include "irq_prio.h"
 #include "stm32h7xx.h"
 
+#include <stdatomic.h>
 #include <string.h>
 
 // Bit timing, 80MHz kernel clock (CLOCK_FDCAN_HZ)
@@ -118,9 +119,9 @@ static void Setup(uint8_t bus, bool loopback) {
 	// No filters yet: accept everything (std and ext) into FIFO0, reject remote frames
 	c->GFC = (0 << FDCAN_GFC_ANFS_Pos) | (0 << FDCAN_GFC_ANFE_Pos) | (1 << FDCAN_GFC_RRFS_Pos) | (1 << FDCAN_GFC_RRFE_Pos);
 
-	// New message in FIFO0 -> line 0
+	// New message in FIFO0 or bus off change -> line 0
 	c->IR = 0xFFFFFFFF;
-	c->IE = FDCAN_IE_RF0NE;
+	c->IE = FDCAN_IE_RF0NE | FDCAN_IE_BOE;
 	c->ILS = 0;
 	c->ILE = FDCAN_ILE_EINT0;
 
@@ -178,7 +179,9 @@ bool CanSend(uint8_t bus, const CanFrame *f) {
 
 bool CanRead(uint8_t bus, CanFrame *f) {
 	if (bus >= CAN_BUSES || rxq_head[bus] == rxq_tail[bus]) return false;
+	atomic_thread_fence(memory_order_acquire);
 	*f = rxq[bus][rxq_tail[bus] & (RXQ_LEN - 1)];
+	atomic_thread_fence(memory_order_release);
 	rxq_tail[bus]++;
 	return true;
 }
@@ -207,6 +210,13 @@ static void RxIsr(uint8_t bus) {
 	uint32_t idx, r0, r1, i;
 	CanFrame *f;
 
+	// Bus off sets INIT and the bus stays dead until it's cleared. The core then waits
+	// for 129 x 11 recessive bits by itself before it joins the bus again.
+	if (c->IR & FDCAN_IR_BO) {
+		c->IR = FDCAN_IR_BO;
+		if ((c->PSR & FDCAN_PSR_BO) && (c->CCCR & FDCAN_CCCR_INIT)) c->CCCR &= ~FDCAN_CCCR_INIT;
+	}
+
 	c->IR = FDCAN_IR_RF0N;
 	while ((c->RXF0S >> FDCAN_RXF0S_F0FL_Pos) & 0x7F) {
 		idx = (c->RXF0S >> FDCAN_RXF0S_F0GI_Pos) & 0x3F;
@@ -226,6 +236,7 @@ static void RxIsr(uint8_t bus) {
 				uint32_t w = e[2 + i / 4];
 				memcpy(&f->data[i], &w, (f->len - i) < 4 ? (f->len - i) : 4);
 			}
+			atomic_thread_fence(memory_order_release);
 			rxq_head[bus]++;
 			rx_count[bus]++;
 		} else {

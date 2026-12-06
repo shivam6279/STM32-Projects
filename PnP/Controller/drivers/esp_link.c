@@ -42,10 +42,31 @@ static bool connected;	// client on the ESP's console port
 static bool replaced;	// a new client replaced the old one
 static bool paused;		// esp bridge has the UART
 static uint32_t last_ms;
+static char pending_sq;	// S / Q that didn't fit in the UART, 0 = none
+static bool pending_ask;	// same for ?
 
-static void Code(char c) {
+// DLE + code goes out whole or not at all, a lone DLE would eat the next byte on the ESP
+static bool Code2(char c) {
 	char b[2] = { DLE, c };
+
+	if (EspTxRoom() < 2) return false;
 	EspWrite(b, 2);
+	return true;
+}
+
+static void Pending() {
+	if (pending_sq && Code2(pending_sq)) pending_sq = 0;
+	if (pending_ask && Code2('?')) pending_ask = false;
+}
+
+// No room: held and sent from Poll. Only the last S / Q matters
+static void Code(char c) {
+	Pending();
+	if (c == '?') {
+		if (pending_ask || !Code2(c)) pending_ask = true;
+	} else if (pending_sq || !Code2(c)) {
+		pending_sq = c;
+	}
 }
 
 static uint16_t U16(const uint8_t *b) {
@@ -111,6 +132,7 @@ static void Poll() {
 	int c;
 
 	if (paused) return;
+	Pending();
 	while ((c = EspReadChar()) >= 0) {
 		if (now - last_ms > FRAME_MS) {
 			// Half a frame and then nothing: drop it (a pad packet is checked at its DLE E)
@@ -127,11 +149,14 @@ static void Poll() {
 				case 'P': Channel(CH_PAD); break;
 				case 'E': Channel(CH_ESP); break;
 				case '+':
-				case '-':
-					// New client or gone, either way what's left is stale
-					if (c == '+' && connected) replaced = true;
-					connected = c == '+';
+					// New client: what's left from the old one is stale
+					if (connected) replaced = true;
+					connected = true;
 					ConFlush();
+					break;
+				case '-':
+					// Gone, but what it sent before closing still runs, like on ethernet
+					connected = false;
 					break;
 			}
 		} else if (c == DLE) {
@@ -160,6 +185,8 @@ void EspLinkPause(bool p) {
 	pad_ms = Millis() - PAD_STALE_MS; // stale until the next packet
 	con_tail = con_head;
 	ctl_tail = ctl_head;
+	pending_sq = 0;
+	pending_ask = false;
 	if (!p) {
 		EspFlushRx();
 		stopped = false;

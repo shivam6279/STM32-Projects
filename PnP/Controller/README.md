@@ -63,6 +63,7 @@ command is still waiting.
 |---|---|
 | G0 / G1 | move. Axes X Y Z A B C U V (I J K = A B C), F in mm/min, modal. F is along X Y Z only (A B just finish with them), deg/min for a rotary only move |
 | G1 .. E(mm/s) | exit speed: end at E (mm/s, not modal) if the next G1 carries straight on (within ~1 deg), and that one starts at it. Queued ending at rest anyway; the end is only swapped when the next G1 arrives before the move's decel has started, else it stops like any move. Never above either move's F / axis limits, lower if a move is too short. No E = rest to rest as before |
+| G2 / G3 X Y I J [F E] / X Y R [F E] | arc in XY, CW / CCW (app/arc.h). I J = centre from the start (always relative), or R (> 0 shorter way, < 0 longer). No X Y = full circle. End radius off the start's by > 0.05 mm / 0.5 % = error. One S-curve along the arc, path speed held to v^2/r <= M204 (else X / Y accel). E and junctions like G1 E, along the tangent: `G1 X.. E200`, `G3 X.. Y.. I0 J7.925 E200`, `G1 X..` never stops. M240 works on arcs too (distances along the curve, `[CAP:..]` with the X Y on the arc). Echoes `Arc r: deg mm limit: in:` (in = speed it starts at, 0 = from rest) |
 | G4 P(ms) / S(s) | wait for motion to finish, then dwell |
 | G20 / G21 | inches (error) / mm |
 | G28 [axes] | homing (StallGuard or limit switch per axis, `home` in diags), order Z, Y, X. Axes not set up for it are set to 0 |
@@ -79,6 +80,8 @@ command is still waiting.
 | M114 | position: planned mm, then `Count` = steps put out |
 | M115 | firmware info + UID |
 | M119 | buttons |
+| M240 [P] D.. [D..] / S I N / R | camera captures along the next G0 / G1 / G2 / G3: at distances (mm along its path from its start, along the curve on an arc, degrees for a rotary only move) or S first, I spacing, N count. P0 / P1 = camera, no P = both. Adds up to 64 per camera, R clears. Each one reports `[CAP:P<cam> n: d: X: Y: .. fired/missed/dropped]` on that port. No args = what's pending |
+| M241 W(us) H(0/1) S(mm) | camera trigger pulse width (default 100) and level (1 = pulse high). S = capture end slack: an M240 distance up to S mm past the end of its move counts as the end (default 0.0125 = one step, 0-1). W / H not while captures are queued. Saved with M500 |
 | M400 | wait for motion to finish |
 | M500 / M501 | save all settings to flash (sector 3, not while moving) / reload the last save. Boot loads the newest save |
 | M502 / M503 | defaults / report settings |
@@ -91,6 +94,25 @@ command is still waiting.
 | T.. | ignored, `ok` |
 
 Typing `diags` switches that port to the diags menu (echo, `[PnP]: ` prompt); `exit` goes back.
+
+## Camera triggers
+TRIGGER1 (PB7, TIM4_CH2) = camera 0 and TRIGGER2 (PC8, TIM8_CH3) = camera 1 go to the DS90UB954's GPIOs.
+The Pi side routes each one over the FPD-Link back channel to that camera's DS90UB953 GPIO3 -> AR0234
+TRIGGER (954 `BC_GPIO_CTL` per RX port, 953 `LOCAL_GPIO_DATA` remote enable). The back channel adds
+~1.5us and ~0.7us of jitter (954 datasheet Table 7-10, 50Mbps), the same at any speed, so the reports
+can calibrate it out.
+
+`M240` then a `G0` / `G1`: each distance becomes an exact time on that move's S-curve (sub-tick), and a
+one-pulse timer fires it. The step DMA interrupt arms it once it's under ~1.2ms away, starting the timer
+and measuring the delay from where the step DMA is, so it fires on the timer clock. Captures on one
+camera have to be W + 612us apart (one refill between them, `M240` with no args says), and M400 waits
+for a move's pulses too. Moves with captures join like any G1 E: the junction re-plans the end of the
+move, so the captures there are taken back and re-timed on the new end (they're > 2 refills ahead,
+not armed yet). If that would put two closer than the gap, there's no junction and the move stops.
+A fault or M112 drops the ones not fired (`dropped`). `trig` in diags shows the queues, `trig fire 0`
+puts out one pulse now.
+
+The pin sheet still has TRIGGER2 as an input; `drivers/trigger.c` sets both pins up as timer outputs.
 
 ## ESP32
 ESP32-C3-MINI-1 (U3) on UART6 (PC6/PC7). EN and BOOT (IO9) on the IO expander (U1, I2C3, 0x20)

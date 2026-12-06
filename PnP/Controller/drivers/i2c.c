@@ -1,5 +1,6 @@
 #include "i2c.h"
 #include "clock.h"
+#include "pins.h"
 #include "stm32h7xx.h"
 
 #define TIMEOUT_MS 5
@@ -18,19 +19,64 @@ void I2cInit() {
 	I2C3->CR1 = I2C_CR1_PE; // analog filter on, no interrupts
 }
 
-// PE off clears the state machine and flags
+// Half an SCL period at ~95kHz. DWT cycle counter is started by StepInit
+static void HalfBit() {
+	uint32_t t = DWT->CYCCNT;
+	while (DWT->CYCCNT - t < CLOCK_SYSCLK_HZ / 200000);
+}
+
+static void Scl(bool high) {
+	PIN_I2C_MAIN_SCL_PORT->BSRR = high ? PIN_I2C_MAIN_SCL_MASK : PIN_I2C_MAIN_SCL_MASK << 16;
+	HalfBit();
+}
+
+static void Sda(bool high) {
+	PIN_I2C_MAIN_SDA_PORT->BSRR = high ? PIN_I2C_MAIN_SDA_MASK : PIN_I2C_MAIN_SDA_MASK << 16;
+	HalfBit();
+}
+
+// A slave stuck mid byte holds SDA low. Clock it out (9 SCL pulses) and send a STOP.
+// Pins are already open drain, just swap AF -> GPIO output and back.
+static void BusClear() {
+	uint32_t i;
+
+	Scl(true);
+	Sda(true);
+	PIN_I2C_MAIN_SCL_PORT->MODER &= ~(3u << (2 * PIN_I2C_MAIN_SCL_NUM));
+	PIN_I2C_MAIN_SCL_PORT->MODER |= 1u << (2 * PIN_I2C_MAIN_SCL_NUM);
+	PIN_I2C_MAIN_SDA_PORT->MODER &= ~(3u << (2 * PIN_I2C_MAIN_SDA_NUM));
+	PIN_I2C_MAIN_SDA_PORT->MODER |= 1u << (2 * PIN_I2C_MAIN_SDA_NUM);
+
+	for (i = 0; i < 9 && !(PIN_I2C_MAIN_SDA_PORT->IDR & PIN_I2C_MAIN_SDA_MASK); i++) {
+		Scl(false);
+		Scl(true);
+	}
+	// STOP: SDA low -> high with SCL high
+	Scl(false);
+	Sda(false);
+	Scl(true);
+	Sda(true);
+
+	PIN_I2C_MAIN_SCL_PORT->MODER |= 2u << (2 * PIN_I2C_MAIN_SCL_NUM);
+	PIN_I2C_MAIN_SCL_PORT->MODER &= ~(1u << (2 * PIN_I2C_MAIN_SCL_NUM));
+	PIN_I2C_MAIN_SDA_PORT->MODER |= 2u << (2 * PIN_I2C_MAIN_SDA_NUM);
+	PIN_I2C_MAIN_SDA_PORT->MODER &= ~(1u << (2 * PIN_I2C_MAIN_SDA_NUM));
+}
+
+// PE off clears the state machine and flags. Clear the bus too if SDA is stuck low
 static bool Fail() {
 	I2C3->CR1 &= ~I2C_CR1_PE;
 	while (I2C3->CR1 & I2C_CR1_PE);
+	if (!(PIN_I2C_MAIN_SDA_PORT->IDR & PIN_I2C_MAIN_SDA_MASK)) BusClear();
 	I2C3->CR1 |= I2C_CR1_PE;
 	return false;
 }
 
-// Wait for a flag, false on NACK or timeout
+// Wait for a flag, false on NACK, lost arbitration, bus error or timeout
 static bool WaitFlag(uint32_t flag) {
 	uint32_t t = Millis();
 	while (!(I2C3->ISR & flag)) {
-		if (I2C3->ISR & I2C_ISR_NACKF) return false;
+		if (I2C3->ISR & (I2C_ISR_NACKF | I2C_ISR_ARLO | I2C_ISR_BERR)) return false;
 		if (Millis() - t > TIMEOUT_MS) return false;
 	}
 	return true;
@@ -47,7 +93,7 @@ static bool Idle() {
 	while (I2C3->ISR & I2C_ISR_BUSY) {
 		if (Millis() - t > TIMEOUT_MS) return false;
 	}
-	I2C3->ICR = I2C_ICR_NACKCF | I2C_ICR_STOPCF;
+	I2C3->ICR = I2C_ICR_NACKCF | I2C_ICR_STOPCF | I2C_ICR_ARLOCF | I2C_ICR_BERRCF;
 	return true;
 }
 

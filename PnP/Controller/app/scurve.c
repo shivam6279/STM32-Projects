@@ -238,6 +238,56 @@ void SCurveAt(const SCurve *s, uint32_t phase, double *u, double *v, uint32_t *t
 	*v = vv;
 }
 
+double SCurveTimeAt(const SCurve *s, double u) {
+	uint32_t dur[SCURVE_PHASES], i, k;
+	double jerk[SCURVE_PHASES], p = 0, v = s->v0, a = 0, d, pe, lo, hi, mid, t0 = 0;
+
+	if (u <= 0) return 0;
+	Phases(s, dur, jerk);
+	for (i = 0; i < SCURVE_PHASES; i++) {
+		d = dur[i];
+		pe = p + d * (v + d * (a / 2 + d * jerk[i] / 6));
+		if (d > 0 && u <= pe) {
+			// p(t) is increasing inside the phase: halve [0, d] down to ~1e-9 tick
+			lo = 0;
+			hi = d;
+			for (k = 0; k < 64 && hi - lo > 1e-9; k++) {
+				mid = (lo + hi) / 2;
+				if (p + mid * (v + mid * (a / 2 + mid * jerk[i] / 6)) < u) lo = mid;
+				else hi = mid;
+			}
+			return t0 + hi;
+		}
+		p = pe;
+		v += d * (a + d * jerk[i] / 2);
+		a += d * jerk[i];
+		t0 += d;
+	}
+	return s->total;
+}
+
+void SCurveEval(const SCurve *s, double t, double *u, double *v) {
+	uint32_t dur[SCURVE_PHASES], i;
+	double jerk[SCURVE_PHASES], p = 0, vv = s->v0, a = 0, d;
+
+	if (t < 0) t = 0;
+	Phases(s, dur, jerk);
+	for (i = 0; i < SCURVE_PHASES; i++) {
+		d = dur[i];
+		if (t <= d) {
+			*u = p + t * (vv + t * (a / 2 + t * jerk[i] / 6));
+			*v = vv + t * (a + t * jerk[i] / 2);
+			return;
+		}
+		p += d * (vv + d * (a / 2 + d * jerk[i] / 6));
+		vv += d * (a + d * jerk[i] / 2);
+		a += d * jerk[i];
+		t -= d;
+	}
+	*u = p;
+	*v = vv;
+}
+
 uint32_t SCurvePhasesFrom(const SCurve *s, uint32_t phase) {
 	uint32_t dur[SCURVE_PHASES], i, n = 0;
 	double jerk[SCURVE_PHASES];

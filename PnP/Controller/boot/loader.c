@@ -102,7 +102,7 @@ bool AppValid(bool crc) {
 	// No size = flashed over SWD
 	if (size == 0) return true;
 
-	if (size < FLASH_WORD || (size % FLASH_WORD) || size + FLASH_WORD > APP_SIZE) return false;
+	if (size < FLASH_WORD || (size % FLASH_WORD) || size > APP_SIZE - FLASH_WORD) return false;
 	info = (const uint32_t *)(APP_BASE + size);
 	if (info[0] != INFO_MAGIC || info[1] != size) return false;
 	return !crc || info[2] == ImageCrc(vec, size);
@@ -135,8 +135,9 @@ static void CmdErase(const uint8_t *p, uint32_t len) {
 
 	if (len != 4) return ReplyErr(ERR_ARGS);
 	sector = Get32(p);
-	if (sector < APP_BASE / FLASH_SECTOR - BOOT_BASE / FLASH_SECTOR || sector >= (APP_BASE - BOOT_BASE + APP_SIZE) / FLASH_SECTOR) {
-		return ReplyErr(ERR_ARGS); // never let it erase the bootloader
+	// App sectors and the settings, never the bootloader
+	if (sector < (APP_BASE - BOOT_BASE) / FLASH_SECTOR || (sector >= (APP_BASE - BOOT_BASE + APP_SIZE) / FLASH_SECTOR && sector != SETTINGS_SECTOR)) {
+		return ReplyErr(ERR_ARGS);
 	}
 	if (sector == 1) have_first = false;
 
@@ -158,7 +159,7 @@ static void CmdWrite(const uint8_t *p, uint32_t len) {
 	off = Get32(p);
 	p += 4;
 	n = len - 4;
-	if ((off % FLASH_WORD) || (n % FLASH_WORD) || off + n > APP_SIZE) return ReplyErr(ERR_ARGS);
+	if ((off % FLASH_WORD) || (n % FLASH_WORD) || off > APP_SIZE || n > APP_SIZE - off) return ReplyErr(ERR_ARGS);
 
 	FlashUnlock();
 	for (i = 0; i < n; i += FLASH_WORD) {
@@ -185,7 +186,7 @@ static void CmdVerify(const uint8_t *p, uint32_t len) {
 	if (len != 8) return ReplyErr(ERR_ARGS);
 	size = Get32(p);
 	crc = Get32(p + 4);
-	if (size < FLASH_WORD || size + FLASH_WORD > APP_SIZE || (size % FLASH_WORD)) return ReplyErr(ERR_ARGS);
+	if (size < FLASH_WORD || size > APP_SIZE - FLASH_WORD || (size % FLASH_WORD)) return ReplyErr(ERR_ARGS);
 	if (!have_first) return ReplyErr(ERR_FIRST);
 	if (first_word[VEC_SIZE] != 0) return ReplyErr(ERR_ARGS); // vector 7 has to be free for the size
 

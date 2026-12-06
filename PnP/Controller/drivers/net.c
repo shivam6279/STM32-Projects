@@ -1,5 +1,6 @@
 #include "net.h"
 #include "clock.h"
+#include "mpu.h"
 #include "pwm.h"
 #include "stepgen.h"
 #include "stm32h7xx.h"
@@ -17,6 +18,9 @@
 
 #define RX_PER_TASK 8	// frames per NetTask call, so a flood can't starve the main loop
 #define CON_WRITE_TIMEOUT_MS 50	// same as USB: a stuck client drops output, it doesn't stall us
+#define CON_RX_LEN 4096	// power of 2. The window only reopens as it's read, so it never overflows
+
+_Static_assert(CON_RX_LEN >= TCP_WND, "console ring smaller than the TCP window");
 
 static struct netif nif;
 static struct udp_pcb *disc;
@@ -28,10 +32,15 @@ static unsigned long rand_state;
 // TCP console: one client, a new one replaces it (the old one may be a dead connection)
 static struct tcp_pcb *con_listen;
 static struct tcp_pcb *con;
-static struct pbuf *con_rx;		// received, not read yet. The window only reopens as it's read
+// Received bytes are copied out of the pool pbufs straight away: holding them while the console
+// sits on a line would empty the pool and then every RX frame (ACKs, ARP) gets dropped
+static char con_rx[CON_RX_LEN] RAM_D1;
+static uint32_t con_rx_head, con_rx_tail;
+static bool con_eof;			// client closed its side, close ours once the rest is read
 static bool con_replaced;		// a new client took over, report one disconnect so it gets greeted
 
 static void ConListen();
+static void ConClose(struct tcp_pcb *pcb);
 
 // ---- lwIP port hooks ----
 
@@ -171,15 +180,19 @@ static void Pump() {
 void NetTask() {
 	if (!up) return;
 	Pump();
+	// Half closed and the console has read everything it sent
+	if (con && con_eof && con_rx_head == con_rx_tail) {
+		struct tcp_pcb *pcb = con;
+		con = NULL;
+		ConClose(pcb);
+	}
 }
 
 // ---- TCP console ----
 
 static void ConDrop() {
-	if (con_rx) {
-		pbuf_free(con_rx);
-		con_rx = NULL;
-	}
+	con_rx_tail = con_rx_head;
+	con_eof = false;
 	con = NULL;
 }
 
@@ -205,13 +218,16 @@ static err_t ConRecv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err) 
 		return ERR_OK;
 	}
 	if (p == NULL) {
-		// Client closed its side
-		ConDrop();
-		ConClose(pcb);
+		// Client closed its side. What it sent still runs (printf 'G28' | nc), NetTask closes ours
+		con_eof = true;
 		return ERR_OK;
 	}
-	if (con_rx) pbuf_cat(con_rx, p);
-	else con_rx = p;
+	// Can't happen inside the window. If it does lwIP keeps it and offers it again later
+	if (CON_RX_LEN - (con_rx_head - con_rx_tail) < p->tot_len) return ERR_MEM;
+	for (struct pbuf *q = p; q != NULL; q = q->next) {
+		for (uint32_t i = 0; i < q->len; i++) con_rx[con_rx_head++ & (CON_RX_LEN - 1)] = ((const char *)q->payload)[i];
+	}
+	pbuf_free(p);
 	return ERR_OK;
 }
 
@@ -226,10 +242,18 @@ static err_t ConAccept(void *arg, struct tcp_pcb *pcb, err_t err) {
 		con_replaced = true;
 	}
 	con = pcb;
+	con_rx_tail = con_rx_head;
+	con_eof = false;
 	tcp_arg(pcb, pcb);
 	tcp_recv(pcb, ConRecv);
 	tcp_err(pcb, ConErr);
 	tcp_nagle_disable(pcb); // "ok" goes out now, not after the Pi's delayed ACK
+	// A client that vanished without a FIN (cable out, PC asleep) is dropped after ~8s of silence
+	// instead of staying "connected" forever
+	ip_set_option(pcb, SOF_KEEPALIVE);
+	pcb->keep_idle = 5000;
+	pcb->keep_intvl = 1000;
+	pcb->keep_cnt = 3;
 	return ERR_OK;
 }
 
@@ -248,9 +272,8 @@ static void ConListen() {
 int NetConReadChar() {
 	uint8_t c;
 
-	if (con_rx == NULL || con == NULL) return -1;
-	c = pbuf_get_at(con_rx, 0);
-	con_rx = pbuf_free_header(con_rx, 1);
+	if (con_rx_head == con_rx_tail || con == NULL) return -1;
+	c = con_rx[con_rx_tail++ & (CON_RX_LEN - 1)];
 	tcp_recved(con, 1);
 	return c;
 }

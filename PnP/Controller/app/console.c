@@ -21,6 +21,7 @@ typedef struct {
 	char line[LINE_LEN];
 	unsigned char len;
 	bool held;		// a whole line is waiting (G-code: the last command is still running)
+	bool too_long;	// the held line didn't fit in line[]: it gets an error, not run cut short
 	bool diags;		// diags mode instead of G-code
 	bool was_connected;
 } con_port;
@@ -33,6 +34,13 @@ static con_port ports[CON_PORTS] = {
 };
 
 static uint8_t out_mask = (1 << CON_PORTS) - 1;
+
+// A port that is there but not taking data (host stopped reading, TCP peer gone without a FIN) costs
+// a write timeout per call, and every line is two calls. After one timeout its output is dropped for
+// STALL_DROP_MS, then tried again, so a stuck port can't slow everything else down.
+#define STALL_DROP_MS 1000
+static uint8_t stalled;
+static uint32_t stall_ms[CON_PORTS];
 
 static int8_t bridge_port = -1;	// -1 = none
 static uint32_t bridge_rx_ms;	// last byte from the host
@@ -55,6 +63,17 @@ int ConsoleReadChar() {
 	return -1;
 }
 
+static void PortWrite(uint8_t p, const char *buf, uint32_t n) {
+	if ((stalled >> p) & 1) {
+		if (Millis() - stall_ms[p] < STALL_DROP_MS) return;
+		stalled &= ~(1 << p);
+	}
+	if (n && ports[p].write(buf, n) < n) {
+		stalled |= 1 << p;
+		stall_ms[p] = Millis();
+	}
+}
+
 // printf ends up here. \n -> \r\n for terminals (G-code hosts don't mind the \r)
 int _write(int file, char *ptr, int len) {
 	int i, start = 0;
@@ -66,17 +85,25 @@ int _write(int file, char *ptr, int len) {
 		start = 0;
 		for (i = 0; i < len; i++) {
 			if (ptr[i] == '\n') {
-				ports[p].write(ptr + start, i - start);
-				ports[p].write("\r\n", 2);
+				PortWrite(p, ptr + start, i - start);
+				PortWrite(p, "\r\n", 2);
 				start = i + 1;
 			}
 		}
-		ports[p].write(ptr + start, len - start);
+		PortWrite(p, ptr + start, len - start);
 	}
 	return len;
 }
 
 static void Greeting(uint8_t p) {
+	con_port *cp = &ports[p];
+
+	stalled &= ~(1 << p); // new terminal / client, whatever was stuck before is gone
+	// Nothing of the last one's carries over: half a line, a held line, its G-code state
+	cp->len = 0;
+	cp->held = false;
+	cp->too_long = false;
+	GcodeReset(p);
 	ConsoleOut(1 << p);
 	if (ports[p].diags) {
 		printf("\nPnP controller\n");
@@ -140,12 +167,14 @@ static void ReadGcode(uint8_t p) {
 
 	while (!cp->held && (c = cp->read()) >= 0) {
 		if (c == '\r' || c == '\n') {
-			if (cp->len == 0) continue;
+			if (cp->len == 0 && !cp->too_long) continue;
 			cp->line[cp->len] = '\0';
 			cp->len = 0;
 			cp->held = true;
 		} else if (cp->len < LINE_LEN - 1) {
 			cp->line[cp->len++] = c;
+		} else {
+			cp->too_long = true;
 		}
 	}
 }
@@ -229,42 +258,86 @@ static void BridgeTask(uint8_t p) {
 	}
 }
 
+// Greeting: UART once at boot, USB / WiFi / ethernet whenever a terminal opens the port
+static void CheckConnect(uint8_t p) {
+	con_port *cp = &ports[p];
+	bool up = cp->connected ? cp->connected() : true;
+
+	if (up && !cp->was_connected && p != bridge_port) Greeting(p);
+	cp->was_connected = up;
+}
+
+static void ServeGcode(uint8_t p) {
+	con_port *cp = &ports[p];
+
+	if (GcodeBusy(p)) GcodeResume(p);
+	ReadGcode(p);
+	if (!cp->held) return;
+	if (cp->too_long) {
+		// Run cut short it would be a different command (a G1 missing its last axes)
+		if (GcodeBusy(p)) return;
+		cp->held = false;
+		cp->too_long = false;
+		printf("Error:Line too long (over %d characters), not run\nok\n", LINE_LEN - 1);
+	} else if (IsWord(cp->line, "diags") && !GcodeBusy(p)) {
+		cp->held = false;
+		cp->diags = true;
+		Greeting(p);
+	} else if (GcodeEmergency(cp->line)) {
+		// M112 doesn't wait behind a running command (Marlin's emergency parser)
+		cp->held = false;
+		GcodeLine(p, cp->line);
+	} else if (!GcodeBusy(p)) {
+		cp->held = false;
+		GcodeLine(p, cp->line);
+	}
+}
+
+// While a diags command streams or waits (diags.c) the main loop isn't running, so this keeps the
+// G-code ports going: a host on another port doesn't time out and M112 still works. Ports in diags
+// mode are left alone (their command would run inside the one that's streaming), so is 'busy'.
+void ConsoleService(uint8_t busy) {
+	uint8_t p, mask = out_mask;
+
+	for (p = 0; p < CON_PORTS; p++) {
+		if ((busy >> p) & 1 || p == bridge_port || ports[p].diags) continue;
+		CheckConnect(p);
+		ConsoleOut(1 << p);
+		ServeGcode(p);
+	}
+	ConsoleOut(mask);
+}
+
+// False if a port in 'mask' has gone (terminal closed, client dropped or replaced). It gets greeted
+// again when it's back, like any new connection
+bool ConsoleUp(uint8_t mask) {
+	uint8_t p;
+
+	for (p = 0; p < CON_PORTS; p++) {
+		if (!((mask >> p) & 1) || ports[p].connected == NULL) continue;
+		if (!ports[p].connected()) {
+			ports[p].was_connected = false;
+			return false;
+		}
+	}
+	return true;
+}
+
 void ConsoleTask() {
 	uint8_t p, diags_mask = 0;
 
 	for (p = 0; p < CON_PORTS; p++) {
 		con_port *cp = &ports[p];
-		bool up = cp->connected ? cp->connected() : true;
 
-		// Greeting: UART once at boot, USB / WiFi / ethernet whenever a terminal opens the port
-		if (up && !cp->was_connected && p != bridge_port) Greeting(p);
-		cp->was_connected = up;
+		CheckConnect(p);
 		ConsoleOut(1 << p);
 
 		if (p == bridge_port) {
 			BridgeTask(p);
 			continue;
 		}
-		if (cp->diags) {
-			ReadDiags(p);
-		} else {
-			if (GcodeBusy(p)) GcodeResume(p);
-			ReadGcode(p);
-			if (cp->held) {
-				if (IsWord(cp->line, "diags") && !GcodeBusy(p)) {
-					cp->held = false;
-					cp->diags = true;
-					Greeting(p);
-				} else if (GcodeEmergency(cp->line)) {
-					// M112 doesn't wait behind a running command (Marlin's emergency parser)
-					cp->held = false;
-					GcodeLine(p, cp->line);
-				} else if (!GcodeBusy(p)) {
-					cp->held = false;
-					GcodeLine(p, cp->line);
-				}
-			}
-		}
+		if (cp->diags) ReadDiags(p);
+		else ServeGcode(p);
 		if (cp->diags) diags_mask |= 1 << p;
 	}
 

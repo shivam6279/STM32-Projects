@@ -52,6 +52,8 @@ static volatile uint8_t pending;	// DIAG went high, not looked at yet
 static volatile uint8_t ignored;
 static volatile uint8_t stall_arm;	// DIAG on these = StallGuard stall, not a fault
 static volatile uint8_t stalled;
+static volatile uint8_t glitched;	// DIAG edge with the pin already low again, not reported yet
+static uint32_t glitches[TMC_DRIVERS];
 static bool booted = false;
 
 // TODO real currents per axis. Until then low enough for the smallest motor here (NEMA 8)
@@ -284,10 +286,16 @@ uint32_t TmcTcoolFor(uint8_t drv, float step_hz) {
 	return t < 1 ? 1 : (uint32_t)t;
 }
 
+// Both are write only, so IFCNT is the only proof they landed: the echo only says they went out
 uint8_t TmcStallSetup(uint8_t drv, uint8_t sgthrs, uint32_t tcoolthrs) {
+	uint32_t c0, c1;
 	uint8_t e;
+
+	if ((e = TmcRead(drv, TMC_IFCNT, &c0)) != TMC_OK) return e;
 	if ((e = TmcWrite(drv, TMC_SGTHRS, sgthrs)) != TMC_OK) return e;
-	return TmcWrite(drv, TMC_TCOOLTHRS, tcoolthrs & 0xFFFFF);
+	if ((e = TmcWrite(drv, TMC_TCOOLTHRS, tcoolthrs & 0xFFFFF)) != TMC_OK) return e;
+	if ((e = TmcRead(drv, TMC_IFCNT, &c1)) != TMC_OK) return e;
+	return ((c1 - c0) & 0xFF) == 2 ? TMC_OK : TMC_NOT_ACCEPTED;
 }
 
 void TmcStallArm(uint8_t mask) {
@@ -390,10 +398,18 @@ void TmcDiagIsr() {
 		stalled |= s;
 		hit &= ~s;
 	}
+	// A fault (short, overtemperature, uv_cp while it lasts) holds DIAG high. Low again by now = a
+	// glitch: seen on Y2's line, idle, right as Z stalled into its stop. Reported, nothing stops
+	glitched |= hit & ~TmcDiagPins();
+	hit &= TmcDiagPins();
 	if (hit) {
 		pending |= hit;
 		StepDriverFault();
 	}
+}
+
+uint32_t TmcGlitches(uint8_t drv) {
+	return drv < TMC_DRIVERS ? glitches[drv] : 0;
 }
 
 // A stall DIAG can hide a real fault on the same pin (no new edge), so look at each driver once
@@ -478,7 +494,7 @@ static void HandleFaults(uint8_t mask) {
 }
 
 void TmcTask() {
-	uint8_t d, e, p, n = 0;
+	uint8_t d, e, p, g, n = 0;
 
 	if (!booted) {
 		booted = true;
@@ -498,6 +514,13 @@ void TmcTask() {
 	__disable_irq();
 	p = pending;
 	pending = 0;
+	g = glitched;
+	glitched = 0;
 	__enable_irq();
 	if (p) HandleFaults(p);
+	for (d = 0; d < TMC_DRIVERS; d++) {
+		if (!((g >> d) & 1)) continue;
+		glitches[d]++;
+		printf("echo:Driver %d DIAG blipped high and was low again, not a fault (%" PRIu32 " so far)\n", d, glitches[d]);
+	}
 }

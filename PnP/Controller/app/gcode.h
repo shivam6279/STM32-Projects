@@ -19,5 +19,6 @@ void GcodeLine(uint8_t port, char *line);	// start a command (ConsoleTask)
 bool GcodeBusy(uint8_t port);				// still running, no "ok" yet
 void GcodeResume(uint8_t port);				// main loop: carry on with a running command
 bool GcodeEmergency(const char *line);		// M112: runs even while a command is busy
+void GcodeReset(uint8_t port);				// new client on the port: its modal state, line numbers, waits go
 
 #endif

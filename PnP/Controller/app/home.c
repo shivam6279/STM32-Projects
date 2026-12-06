@@ -82,17 +82,20 @@ static uint8_t Next() {
 	return 0;
 }
 
-// StallGuard off, currents back. Safe to call more than once
+// StallGuard off, currents back. Safe to call more than once. TCOOLTHRS goes to 0 before the stall
+// interrupt is disarmed: DIAG still bounces while the motor settles, and once disarmed that's a fault
 static void Restore() {
 	uint8_t d;
+
+	for (d = 0; d < MOTION_DRIVERS && !Switch(ax); d++) {
+		if (!((drv >> d) & 1)) continue;
+		// Left at homing current / threshold, the next loaded move would read as a driver fault
+		if (TmcStallSetup(d, 0, 0) != TMC_OK || TmcRunCurrent(d, 0) != TMC_OK) {
+			printf("Error:Driver %d didn't take its settings back after homing, tmc setup %d\n", d, d);
+		}
+	}
 	TmcStallDisarm();
 	ButtonsLimitDisarm();
-	if (Switch(ax)) return; // drivers weren't touched
-	for (d = 0; d < MOTION_DRIVERS; d++) {
-		if (!((drv >> d) & 1)) continue;
-		TmcStallSetup(d, 0, 0);
-		TmcRunCurrent(d, 0);
-	}
 }
 
 static void Finish(uint8_t res) {
@@ -136,6 +139,12 @@ static void Begin() {
 	armed = false;
 	pass = 0;
 	fail = HOME_OK;
+	if (!StepRunning()) {
+		// Stopped between two axes (M112, a fault): don't touch the drivers
+		drv = 0;
+		Finish(HOME_FAULT);
+		return;
+	}
 	if (drv == 0) {
 		printf("Error:%c: all its drivers are ignored\n", motion_axes[ax].name);
 		Finish(HOME_DRIVERS);
@@ -192,10 +201,17 @@ static void Seek() {
 		// Arm the interrupt first, so the first stall DIAG already counts as a stall
 		TmcStallArm(drv);
 		hz = h->speed * motion_axes[ax].steps_per_mm * HOME_ARM_FRAC;
-		for (d = 0; d < MOTION_DRIVERS; d++) {
-			if ((drv >> d) & 1) TmcStallSetup(d, h->sgthrs, TmcTcoolFor(d, hz));
-		}
 		armed = true;
+		for (d = 0; d < MOTION_DRIVERS; d++) {
+			// Not armed = no stall ever comes, it would grind into the stop for the rest of the travel
+			if ((drv >> d) & 1 && TmcStallSetup(d, h->sgthrs, TmcTcoolFor(d, hz)) != TMC_OK) {
+				printf("Error:Driver %d didn't take the StallGuard settings\n", d);
+				JogStop();
+				fail = HOME_FAULT;
+				state = ST_STOP;
+				return;
+			}
+		}
 	}
 
 	if (Switch(ax)) st = ButtonsLimitCheck() ? drv : 0; // one switch halts them all
@@ -262,7 +278,6 @@ static void Stop() {
 	}
 	if (again) err = MotionActual(ax) - h->pos; // where it thought it was vs where the stop is
 	MotionSetPosition(ax, h->pos);
-	homed |= 1 << ax;
 
 	printf("echo:%c on the %s after %.2f mm", motion_axes[ax].name, Switch(ax) ? "switch" : "stop", (double)hi);
 	if (drv & (drv - 1) && !Switch(ax)) printf(", drivers %.3f mm apart", (double)(hi - lo));
@@ -303,6 +318,7 @@ void HomeTask() {
 			if (!StepRunning()) {
 				Finish(HOME_FAULT);
 			} else if (MotionIdle()) {
+				if (fail == HOME_OK) homed |= 1 << ax; // only once the backoff made it too
 				todo &= ~(1 << ax);
 				if (todo) {
 					state = ST_START;

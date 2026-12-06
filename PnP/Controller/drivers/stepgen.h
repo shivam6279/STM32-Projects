@@ -44,5 +44,6 @@ bool StepDryRun(bool on);				// true: DMA writes a dummy word, no pins move (onl
 bool StepDry();							// dry run on
 uint32_t StepIsrMaxUs();				// worst buffer refill time so far, us (budget: STEP_HALF us)
 void StepIsrReset();
+void StepOutPos(uint64_t *tick, uint32_t *clk);	// step DMA interrupt only: the tick it writes next, timer clocks since the last one
 
 #endif

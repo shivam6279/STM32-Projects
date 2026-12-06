@@ -7,7 +7,8 @@
 
 // Motion planner: point to point moves in mm, broken into S-curve segments for the step
 // generator. Moves run one after another on a shared timeline (like G-code lines). All axes in
-// a move start and stop together and move in a straight line between the two points.
+// a move start and stop together and move in a straight line between the two points (or along an
+// arc, MotionArc).
 //
 // Axes are what G-code talks about (X, Y, ...). Drivers are the 8 STEP/DIR channels. An axis can
 // drive more than one driver (Y = Y1 + Y2 gantry): every driver of an axis gets the same
@@ -41,6 +42,7 @@ extern float motion_accel;			// path acceleration limit, mm/s^2 (M204), 0 = axis
 #define MOTION_BAD		3	// bad target / feed / config
 #define MOTION_FAULT	4	// step generator stopped (E-stop / fault), needs MotionRecover
 #define MOTION_JOG		5	// jog mode has the axes (jog.c)
+#define MOTION_CHECK	6	// MotionMovePlanned: the check turned it down
 
 #define MOTION_MAX_STEP_HZ	200000	// per driver, the refill ISR is the limit (pins could do 500k)
 
@@ -64,6 +66,28 @@ uint8_t MotionMove(const float *target, uint8_t mask, float feed);	// absolute m
 // along the path) when the next move carries straight on. It's queued ending at rest either way,
 // the end is only swapped once the next move is here. exit < 0 = MotionMove
 uint8_t MotionMoveExit(const float *target, uint8_t mask, float feed, float exit);
+// Called with the move's final plan, the tick it starts at and its length (mm, degrees for a rotary
+// only move) before anything is queued. False = nothing queued, MOTION_CHECK
+typedef bool (*MotionPlanCheck)(const SCurve *sc, uint64_t start, double len);
+// A G1 E junction re-plans the end of this move: from 'tick' (where it is at u) on it follows 'rem',
+// which covers u..1 of it. commit = false: could whatever was timed on the old end (captures) be
+// timed on this one? False = no junction, the move stops as planned. commit = true: it's happening.
+// rem = NULL: the junction was given up after all, forget the last check
+typedef bool (*MotionJoinCheck)(uint64_t tick, double u, const SCurve *rem, bool commit);
+// MotionMoveExit with a check, and a re-time callback for when the next G1 joins it (capture.c)
+uint8_t MotionMovePlanned(const float *target, uint8_t mask, float feed, float exit, MotionPlanCheck check, MotionJoinCheck rejoin);
+// G2 / G3 in the XY plane (arc.h): from where X Y are now to x y (mm), centre at start + (ci, cj).
+// x y = the start = a full circle. Joins / is joined like a G1 E (along the tangent), path speed
+// held to v^2 / r <= M204 (else the X / Y accel limit). MOTION_BAD: ArcWhy() says why
+typedef struct {
+	float r, sweep, len;	// mm, degrees (+ = CCW), mm
+	float limit;			// mm/s, the most it can go (feed, axis and centripetal limits)
+	float entry;			// mm/s it starts at, 0 = from rest
+} MotionArcInfo;
+uint8_t MotionArc(float x, float y, float ci, float cj, bool ccw, float feed, float exit, MotionArcInfo *info);
+// MotionArc with a check and a re-time callback (captures along the arc, capture.c). The check's
+// len is the arc length, u along the plan is the fraction of it
+uint8_t MotionArcPlanned(float x, float y, float ci, float cj, bool ccw, float feed, float exit, MotionArcInfo *info, MotionPlanCheck check, MotionJoinCheck rejoin);
 void MotionJunctionStats(MotionJunctions *s);
 void MotionJunctionsReset();
 bool MotionIdle();					// all queued motion played out

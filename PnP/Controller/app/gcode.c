@@ -1,17 +1,21 @@
 #include "gcode.h"
 #include "adc.h"
+#include "arc.h"
 #include "board.h"
 #include "boot.h"
 #include "buttons.h"
+#include "capture.h"
 #include "clock.h"
 #include "console.h"
 #include "home.h"
+#include "jog.h"
 #include "motion.h"
 #include "probe.h"
 #include "pwm.h"
 #include "settings.h"
 #include "stepgen.h"
 #include "tmc.h"
+#include "trigger.h"
 #include "usb.h"
 
 #include <inttypes.h>
@@ -24,7 +28,7 @@
 
 // What a port is waiting on before it can answer "ok"
 #define WAIT_NONE		0
-#define WAIT_MOVE		1	// G0/G1 that didn't fit in the step queues yet
+#define WAIT_MOVE		1	// G0/G1/G2/G3 that didn't fit in the step queues yet
 #define WAIT_IDLE		2	// M400
 #define WAIT_DWELL		3	// G4: motion done, then a timed wait
 #define WAIT_HOME		4	// G28: motion done, then home (home.c), axes that cannot home are zeroed
@@ -38,6 +42,9 @@ typedef struct {
 	uint8_t mask;
 	float feed;
 	float exit;				// G1 E: exit speed, mm/s, 0 = none
+	bool arc;				// the move is a G2 / G3: target X Y, centre at start + (arc_i, arc_j)
+	bool arc_ccw;
+	float arc_i, arc_j;
 	bool idle_seen;			// G4: motion finished, dwell timer running. G28: homing started
 	uint32_t dwell_start, dwell_ms;
 	uint8_t coil_ch;		// M106/M107 waiting for motion to finish
@@ -46,6 +53,9 @@ typedef struct {
 	bool probe_g382;		// reaching the target is an error
 	float coil_duty;		// 0-1, COIL_PROFILE = on with the channel's strike / hold profile
 	int32_t last_line;		// Marlin style line numbers (N..)
+	CaptureList caps;		// M240: for the next G0 / G1 / G2 / G3
+	bool relative;			// G91. Per port: a terminal's G91 mustn't turn a host's moves relative
+	float modal_feed;		// mm/s, set with F (mm/min like Marlin), 0 = FEED_DEFAULT
 } gcode_port;
 
 typedef struct {
@@ -55,11 +65,25 @@ typedef struct {
 } gcode_word;
 
 #define COIL_PROFILE	-1.0f
+#define FEED_DEFAULT	50.0f	// mm/s until a port sends F
 
 static gcode_port gp[CON_PORTS];
-static bool relative = false;	// G91
-static float feed = 50;			// mm/s, modal, set with F (mm/min like Marlin)
 static bool halted = false;		// after M112 or a step generator fault, until M999
+
+void GcodeReset(uint8_t p) {
+	gcode_port *g = &gp[p];
+
+	g->wait = WAIT_NONE;
+	g->last_line = 0;
+	g->relative = false;
+	g->modal_feed = 0;
+	CaptureClear(&g->caps);
+}
+
+static void ClearCaptures() {
+	uint8_t q;
+	for (q = 0; q < CON_PORTS; q++) CaptureClear(&gp[q].caps);
+}
 
 static void Ok() {
 	printf("ok\n");
@@ -122,11 +146,28 @@ static bool Enable() {
 
 static void TryMove(uint8_t p) {
 	gcode_port *g = &gp[p];
-	uint8_t res = MotionMoveExit(g->target, g->mask, g->feed, g->exit);
+	bool caps = CapturePending(&g->caps);
+	MotionArcInfo arc;
+	uint8_t res;
+
+	if (g->arc && caps) res = CaptureArc(p, &g->caps, g->target[0], g->target[1], g->arc_i, g->arc_j, g->arc_ccw, g->feed, g->exit, &arc);
+	else if (g->arc) res = MotionArc(g->target[0], g->target[1], g->arc_i, g->arc_j, g->arc_ccw, g->feed, g->exit, &arc);
+	else if (caps) res = CaptureMove(p, &g->caps, g->target, g->mask, g->feed, g->exit);
+	else res = MotionMoveExit(g->target, g->mask, g->feed, g->exit);
 
 	if (res == MOTION_BUSY) return; // queue full, try again next time round
 	g->wait = WAIT_NONE;
-	if (res == MOTION_BAD) printf("Error:Bad move\n");
+	CaptureClear(&g->caps); // they were for this move, whatever happened to it
+	if (g->arc && res == MOTION_OK) {
+		printf("echo:Arc r:%.3f %.1fdeg %.2fmm limit:%.1fmm/s in:%.1fmm/s\n", (double)arc.r, (double)arc.sweep, (double)arc.len, (double)arc.limit, (double)arc.entry);
+	} else if (g->arc && res == MOTION_BAD) {
+		printf("Error:G%d: %s, move not made\n", g->arc_ccw ? 3 : 2, ArcWhy());
+		Ok();
+		return;
+	}
+	if (res == MOTION_CHECK) printf("Error:M240: %s, move not made\n", CaptureWhy());
+	else if (res == MOTION_NOMOVE && caps) printf("Error:M240: the move goes nowhere, captures dropped\n");
+	else if (res == MOTION_BAD) printf("Error:Bad move\n");
 	else if (res == MOTION_JOG) printf("Error:Jog mode (Xbox controller) has the axes, move ignored\n");
 	else if (res == MOTION_FAULT) {
 		halted = true;
@@ -135,9 +176,43 @@ static void TryMove(uint8_t p) {
 	Ok();
 }
 
+// A fault or M112 stops the step generator with the queues still full: they never play out, so
+// MotionIdle() stays false until M999 and anything waiting for it would hold its "ok" forever (and
+// with it every line after it). Home / probe, once started, see the fault and finish themselves.
+static bool StopWait(gcode_port *g) {
+	if (StepRunning()) return false;
+	switch (g->wait) {
+		case WAIT_IDLE:
+		case WAIT_DWELL:
+		case WAIT_COIL:
+		case WAIT_DISABLE:
+			return true;
+		case WAIT_HOME:
+		case WAIT_PROBE:
+			return !g->idle_seen;
+	}
+	return false;
+}
+
 void GcodeResume(uint8_t p) {
 	gcode_port *g = &gp[p];
 	uint8_t i;
+
+	if (StopWait(g)) {
+		// M18 / M84 still gets what it asked for, drivers off. So does M107 / M106 S0: a valve or
+		// pump has to be switchable off while stopped, M999 is refused while a driver fault stays
+		if (g->wait == WAIT_DISABLE) {
+			BoardStepperEnable(false);
+		} else if (g->wait == WAIT_COIL && g->coil_duty == 0) {
+			PwmSet(g->coil_ch, 0);
+		} else {
+			halted = true;
+			printf("Error:Stopped, send M999 to resume\n");
+		}
+		g->wait = WAIT_NONE;
+		Ok();
+		return;
+	}
 
 	switch (g->wait) {
 		case WAIT_MOVE:
@@ -163,16 +238,32 @@ void GcodeResume(uint8_t p) {
 		case WAIT_HOME: {
 			uint8_t res, hm;
 			if (!g->idle_seen) {
+				uint8_t zero = 0, bad = 0;
 				if (!MotionIdle() || HomeBusy()) break;
-				// Axes not set up for homing (no dir / sgthrs / travel) just get zeroed, like before
+				// Axes with no homing set up at all (no dir) just get zeroed, like before. One that is set
+				// up but can't home right now (M914 0, its driver ignored, no switch) is an error: zeroing
+				// it where it stands would be a silent wrong position
 				hm = g->mask & HomeReadyMask();
 				for (i = 0; i < MOTION_AXES; i++) {
-					if ((g->mask >> i) & 1 && !((hm >> i) & 1)) {
-						MotionSetPosition(i, 0);
-						if (home_axes[i].dir != 0) printf("echo:%c can't home yet (home set), position set to 0\n", motion_axes[i].name);
+					if (!((g->mask >> i) & 1) || ((hm >> i) & 1)) continue;
+					if (home_axes[i].dir == 0) zero |= 1 << i;
+					else bad |= 1 << i;
+				}
+				if (bad || JogActive()) {
+					for (i = 0; i < MOTION_AXES; i++) {
+						if ((bad >> i) & 1) printf("Error:G28: %c can't home (home set / M914 / ignored driver), nothing homed\n", motion_axes[i].name);
+					}
+					if (JogActive()) printf("Error:G28: jog mode (Xbox controller) has the axes, nothing homed\n");
+					g->wait = WAIT_NONE;
+					Ok();
+					break;
+				}
+				res = hm ? HomeStart(hm) : HOME_OK;
+				if (res == HOME_OK) {
+					for (i = 0; i < MOTION_AXES; i++) {
+						if ((zero >> i) & 1) MotionSetPosition(i, 0);
 					}
 				}
-				res = HomeStart(hm);
 				if (res != HOME_OK || hm == 0) {
 					if (res != HOME_OK) printf("Error:G28: %s\n", HomeError(res));
 					g->wait = WAIT_NONE;
@@ -274,6 +365,7 @@ static void ReportSettings(uint16_t which) {
 		for (i = 0; i < MOTION_AXES; i++) v[i] = home_axes[i].sgthrs;
 		ReportAxes("M914", v);
 	}
+	if (which == 0 || which == 241) printf("echo:  M241 W%u H%u S%.4f\n", trig_config.width_us, trig_config.active_high, (double)capture_slack);
 	if (which == 0 || which == 790) {
 		for (i = 0; i < PWM_CHANNELS; i++) {
 			PwmProfile *pr = &pwm_profiles[i];
@@ -332,12 +424,21 @@ static void StallSetting(gcode_word *w, uint8_t n) {
 	if (!any) ReportSettings(914);
 }
 
-// M92 / M201 / M203 / M205: set the per axis value for every axis letter given, or report
+// M92 / M201 / M203 / M205: set the per axis value for every axis letter given, or report.
+// M92 re-reads the positions from the step counts, so only with nothing queued or jogging
 static void AxisSetting(uint8_t code, gcode_word *w, uint8_t n) {
 	uint8_t k;
 	int8_t ax;
 	bool any = false;
 
+	if (code == 92 && (!MotionIdle() || JogActive())) {
+		for (k = 1; k < n; k++) {
+			if (Axis(w[k].letter) >= 0 && w[k].has_value) {
+				printf("Error:M92: not while moving\n");
+				return;
+			}
+		}
+	}
 	for (k = 1; k < n; k++) {
 		ax = Axis(w[k].letter);
 		if (ax < 0 || !w[k].has_value) continue;
@@ -363,10 +464,19 @@ static void CoilProfile(gcode_word *w, uint8_t n) {
 	uint8_t k;
 
 	for (k = 1; k < n; k++) {
-		if (w[k].letter == 'P') ch = w[k].value;
+		if (w[k].letter != 'P') continue;
+		if (!w[k].has_value) {
+			printf("Error:P must be 0-%d\n", PWM_CHANNELS - 1);
+			return;
+		}
+		ch = w[k].value;
+	}
+	if (ch < 0 && n == 1) {
+		ReportSettings(790);
+		return;
 	}
 	if (ch < 0) {
-		ReportSettings(790);
+		printf("Error:P must be 0-%d\n", PWM_CHANNELS - 1);
 		return;
 	}
 	if (ch >= PWM_CHANNELS) {
@@ -393,6 +503,105 @@ static void CoilProfile(gcode_word *w, uint8_t n) {
 	pwm_profiles[(uint8_t)ch] = pr; // from the next M106
 }
 
+// M240 [P<cam>] D<mm> [D<mm> ...] | S<first> I<spacing> N<count> | R: captures at those distances along
+// the next G0 / G1 / G2 / G3 (from its start, along its path, along the curve on an arc). No P = both cameras. Adds to what's pending; any
+// error drops everything pending, so a host never runs a sweep with half its captures
+static void CaptureCmd(gcode_port *g, gcode_word *w, uint8_t n) {
+	uint8_t k, c, cams = (1 << TRIG_CAMS) - 1;
+	float first = 0, step = 0;
+	int32_t count = -1, i;
+	bool ok = true, words = false;
+
+	for (k = 1; k < n; k++) {
+		if (w[k].letter == 'R') {
+			CaptureClear(&g->caps);
+			printf("echo:M240 captures cleared\n");
+			return;
+		}
+		if (w[k].letter == 'P') {
+			if (!w[k].has_value || w[k].value < 0 || w[k].value >= TRIG_CAMS) {
+				printf("Error:M240: P must be 0-%d (no P = both)\n", TRIG_CAMS - 1);
+				return;
+			}
+			cams = 1 << (uint8_t)w[k].value;
+		}
+	}
+	for (k = 1; k < n && ok; k++) {
+		if (!w[k].has_value) continue;
+		switch (w[k].letter) {
+			case 'D':
+				ok = CaptureAdd(&g->caps, cams, w[k].value);
+				words = true;
+				break;
+			case 'S': first = w[k].value; words = true; break;
+			case 'I': step = w[k].value; words = true; break;
+			case 'N': count = (int32_t)w[k].value; words = true; break;
+		}
+	}
+	if (ok && count >= 0) {
+		if (count > 1 && step <= 0) {
+			printf("Error:M240: I (spacing) must be > 0 with N > 1, all pending captures dropped\n");
+			CaptureClear(&g->caps);
+			return;
+		}
+		for (i = 0; i < count && ok; i++) ok = CaptureAdd(&g->caps, cams, first + i * step);
+	}
+	if (!ok) {
+		printf("Error:M240: distances must be >= 0, at most %d per camera per move, all pending captures dropped\n", CAP_MAX);
+		CaptureClear(&g->caps);
+		return;
+	}
+	if (!words) {
+		printf("echo:M240 pending");
+		for (c = 0; c < TRIG_CAMS; c++) printf(" P%u:%u", c, g->caps.n[c]);
+		printf(", at least %" PRIu32 " us apart per camera\n", CaptureGapUs());
+	}
+}
+
+// M241 W<us> H<0|1> S<mm>: trigger pulse width and active level, capture end slack, or report
+static void TriggerSetting(gcode_word *w, uint8_t n) {
+	TrigConfig c = trig_config;
+	float slack = capture_slack;
+	uint8_t k;
+
+	if (n == 1) {
+		ReportSettings(241);
+		return;
+	}
+	for (k = 1; k < n; k++) {
+		if (!w[k].has_value) continue;
+		if (w[k].letter == 'W') {
+			if (w[k].value < 2 || w[k].value > TRIG_WIDTH_MAX) {
+				printf("Error:M241: W is 2-%d us\n", TRIG_WIDTH_MAX);
+				return;
+			}
+			c.width_us = (uint16_t)w[k].value;
+		}
+		if (w[k].letter == 'H') {
+			if (w[k].value != 0 && w[k].value != 1) {
+				printf("Error:M241: H is 1 (pulse high) or 0 (pulse low)\n");
+				return;
+			}
+			c.active_high = (uint8_t)w[k].value;
+		}
+		if (w[k].letter == 'S') {
+			if (!(w[k].value >= 0 && w[k].value <= CAP_SLACK_MAX)) {
+				printf("Error:M241: S (capture end slack) is 0-%.1f mm\n", (double)CAP_SLACK_MAX);
+				return;
+			}
+			slack = w[k].value;
+		}
+	}
+	// The pins can't change under a queued pulse; the slack only matters to moves still to come
+	if ((c.width_us != trig_config.width_us || c.active_high != trig_config.active_high) && !TrigIdle()) {
+		printf("Error:M241: W / H not while captures are queued\n");
+		return;
+	}
+	capture_slack = slack;
+	trig_config = c;
+	TrigApply();
+}
+
 // Probe words onto c: F (mm/min) P S N A D R W V U T L H, Z = target. False on a bad value
 static bool ProbeWords(ProbeConfig *c, gcode_word *w, uint8_t n, float *z, bool *has_z) {
 	uint8_t k;
@@ -408,7 +617,7 @@ static bool ProbeWords(ProbeConfig *c, gcode_word *w, uint8_t n, float *z, bool 
 				if (has_z) *has_z = true;
 				break;
 			case 'F': c->feed = v / 60; break;
-			case 'P': c->ch = v < 0 ? 255 : (uint8_t)v; break;
+			case 'P': c->ch = v < 0 || v > 255 ? 255 : (uint8_t)v; break;
 			case 'S': c->drop = v; break;
 			case 'N': c->need = v < 0 || v > 255 ? 0 : (uint8_t)v; break;
 			case 'A': c->avg = v < 0 || v > 255 ? 0 : (uint8_t)v; break;
@@ -417,7 +626,7 @@ static bool ProbeWords(ProbeConfig *c, gcode_word *w, uint8_t n, float *z, bool 
 			case 'W': c->roll_ms = v < 0 || v > 60000 ? 60000 : (uint16_t)v; break;
 			case 'V': c->min_vac = v; break;
 			case 'U': c->rise = v; break;
-			case 'T': c->timeout_ms = v < 0 ? 0 : (uint32_t)v; break;
+			case 'T': c->timeout_ms = v < 0 ? 0 : v > 3600000 ? 3600000 : (uint32_t)v; break;
 			case 'L': c->z_lo = v; break;
 			case 'H': c->z_hi = v; break;
 		}
@@ -456,6 +665,8 @@ static void Pressure() {
 
 // ---- line handling ----
 
+static void Clean(char *s);
+
 static bool LineNumber(uint8_t p, char *s) {
 	gcode_port *g = &gp[p];
 	char *star = strchr(s, '*');
@@ -463,7 +674,9 @@ static bool LineNumber(uint8_t p, char *s) {
 	char *c;
 	int32_t n;
 
-	if (*s != 'N') {
+	char tmp[24];
+
+	if (*s != 'N' && *s != 'n') {
 		if (star) *star = '\0'; // checksum without a line number: ignore it
 		return true;
 	}
@@ -478,7 +691,10 @@ static bool LineNumber(uint8_t p, char *s) {
 		return false;
 	}
 	*star = '\0';
-	if (n != g->last_line + 1 && strstr(s, "M110") == NULL) {
+	strncpy(tmp, s, sizeof(tmp) - 1);
+	tmp[sizeof(tmp) - 1] = '\0';
+	Clean(tmp);
+	if (n != g->last_line + 1 && strstr(tmp, "M110") == NULL) {
 		printf("Error:Line Number is not Last Line Number+1, Last Line: %" PRId32 "\nResend: %" PRId32 "\nok\n", g->last_line, g->last_line + 1);
 		return false;
 	}
@@ -530,19 +746,29 @@ void GcodeLine(uint8_t p, char *line) {
 	int8_t ax;
 	int code;
 
-	strncpy(buf, line, sizeof(buf) - 1);
-	buf[sizeof(buf) - 1] = '\0';
-	Clean(buf);
+	if (strlen(line) >= sizeof(buf)) {
+		printf("Error:Line too long (over %u characters), not run\n", (unsigned)sizeof(buf) - 1);
+		Ok();
+		return;
+	}
+	strcpy(buf, line);
 	{
 		char *s = buf;
 		while (*s == ' ') s++;
 		memmove(buf, s, strlen(s) + 1);
 	}
+	// Checksum over what the host sent, before the comments go and it's uppercased (Marlin)
 	if (!LineNumber(p, buf)) return;
+	Clean(buf);
 
 	n = Words(buf, w);
 	if (n == 0) {
 		Ok(); // empty line or just a comment
+		return;
+	}
+	if ((w[0].letter == 'G' || w[0].letter == 'M') && !w[0].has_value) {
+		printf("echo:Unknown command: \"%s\"\n", line);
+		Ok();
 		return;
 	}
 	code = (int)w[0].value;
@@ -551,29 +777,99 @@ void GcodeLine(uint8_t p, char *line) {
 		switch (code) {
 			case 0:
 			case 1:
-				if (CheckHalt()) break;
+				if (CheckHalt()) {
+					CaptureClear(&g->caps);
+					break;
+				}
 				for (i = 0; i < MOTION_AXES; i++) g->target[i] = MotionPosition(i);
 				g->mask = 0;
 				g->exit = 0;
+				g->arc = false;
 				for (k = 1; k < n; k++) {
-					if (w[k].letter == 'F' && w[k].has_value && w[k].value > 0) feed = w[k].value / 60; // mm/min -> mm/s
+					if (w[k].letter == 'F' && w[k].has_value && w[k].value > 0) g->modal_feed = w[k].value / 60; // mm/min -> mm/s
 					if (w[k].letter == 'E' && w[k].has_value && w[k].value > 0) g->exit = w[k].value; // mm/s, not modal
 					ax = Axis(w[k].letter);
 					if (ax < 0 || !w[k].has_value) continue;
-					g->target[ax] = relative ? g->target[ax] + w[k].value : w[k].value;
+					g->target[ax] = g->relative ? g->target[ax] + w[k].value : w[k].value;
 					g->mask |= 1 << ax;
 				}
-				if (g->mask == 0) break; // just a feed change
-				if (!Enable()) break; // Marlin enables the drivers on a move
-				g->feed = feed;
+				if (g->mask == 0) break; // just a feed change, M240 captures stay for the move
+				if (!Enable()) { // Marlin enables the drivers on a move
+					CaptureClear(&g->caps);
+					break;
+				}
+				g->feed = g->modal_feed > 0 ? g->modal_feed : FEED_DEFAULT;
 				g->wait = WAIT_MOVE;
 				TryMove(p);
 				return;
+			case 2:
+			case 3: {
+				// G2 / G3 X Y I J | R [F] [E], XY plane. I J: the centre from the start, always relative
+				bool has_ij = false, has_r = false, bad = false;
+				float r = 0;
+				double ci, cj;
+
+				if (CheckHalt()) {
+					CaptureClear(&g->caps);
+					break;
+				}
+				g->target[0] = MotionPosition(0);
+				g->target[1] = MotionPosition(1);
+				g->mask = 1 << 0 | 1 << 1;
+				g->exit = 0;
+				g->arc_i = 0;
+				g->arc_j = 0;
+				for (k = 1; k < n; k++) {
+					char c = w[k].letter;
+					if (!w[k].has_value) {
+						bad = true;
+						continue;
+					}
+					if (c == 'F' && w[k].value > 0) g->modal_feed = w[k].value / 60;
+					else if (c == 'E') g->exit = w[k].value > 0 ? w[k].value : 0;
+					else if (c == 'X') g->target[0] = g->relative ? g->target[0] + w[k].value : w[k].value;
+					else if (c == 'Y') g->target[1] = g->relative ? g->target[1] + w[k].value : w[k].value;
+					else if (c == 'I') { g->arc_i = w[k].value; has_ij = true; }
+					else if (c == 'J') { g->arc_j = w[k].value; has_ij = true; }
+					else if (c == 'R') { r = w[k].value; has_r = true; }
+					else if (c != 'F') bad = true;
+				}
+				if (bad) {
+					printf("Error:G%d takes X Y I J or R, F, E (with values), XY plane only. Move not made\n", code);
+					CaptureClear(&g->caps);
+					break;
+				}
+				if (has_ij == has_r || (has_r && r == 0)) {
+					printf("Error:G%d needs I / J (the centre) or R, not both\n", code);
+					CaptureClear(&g->caps);
+					break;
+				}
+				if (has_r) {
+					if (!ArcCentreR(MotionPosition(0), MotionPosition(1), g->target[0], g->target[1], r, code == 3, &ci, &cj)) {
+						printf("Error:G%d: %s, move not made\n", code, ArcWhy());
+						CaptureClear(&g->caps);
+						break;
+					}
+					g->arc_i = (float)ci;
+					g->arc_j = (float)cj;
+				}
+				if (!Enable()) {
+					CaptureClear(&g->caps);
+					break;
+				}
+				g->arc = true;
+				g->arc_ccw = code == 3;
+				g->feed = g->modal_feed > 0 ? g->modal_feed : FEED_DEFAULT;
+				g->wait = WAIT_MOVE;
+				TryMove(p);
+				return;
+			}
 			case 4:
 				g->dwell_ms = 0;
 				for (k = 1; k < n; k++) {
-					if (w[k].letter == 'P') g->dwell_ms = (uint32_t)w[k].value;
-					if (w[k].letter == 'S') g->dwell_ms = (uint32_t)(w[k].value * 1000);
+					float ms = w[k].letter == 'P' ? w[k].value : w[k].letter == 'S' ? w[k].value * 1000 : -1;
+					if (ms < 0 || !w[k].has_value) continue;
+					g->dwell_ms = ms > 3600000 ? 3600000 : (uint32_t)ms;
 				}
 				g->idle_seen = false;
 				g->wait = WAIT_DWELL;
@@ -614,7 +910,7 @@ void GcodeLine(uint8_t p, char *line) {
 					printf("[PRB:E why:no Z target]\nError:G38.%d: no Z target\n", sub);
 					break;
 				}
-				if (relative) g->probe_z += MotionPosition(Axis('Z'));
+				if (g->relative) g->probe_z += MotionPosition(Axis('Z'));
 				if (!Enable()) break;
 				g->probe_g382 = sub == 2;
 				g->idle_seen = false;
@@ -623,12 +919,17 @@ void GcodeLine(uint8_t p, char *line) {
 				return;
 			}
 			case 90:
-				relative = false;
+				g->relative = false;
 				break;
 			case 91:
-				relative = true;
+				g->relative = true;
 				break;
 			case 92:
+				// The planner's position is stale while jogging: it's re-read from the steps when the jog ends
+				if (JogActive()) {
+					printf("Error:Jog mode (Xbox controller) has the axes, G92 ignored\n");
+					break;
+				}
 				for (k = 1; k < n; k++) {
 					ax = Axis(w[k].letter);
 					if (ax >= 0 && w[k].has_value) MotionSetPosition(ax, w[k].value);
@@ -649,6 +950,11 @@ void GcodeLine(uint8_t p, char *line) {
 				break;
 			case 18:
 			case 84:
+				// The jog counts steps as it goes, with the drivers off they'd never happen
+				if (JogActive() && StepRunning()) {
+					printf("Error:Jog mode (Xbox controller) has the axes, drivers stay on\n");
+					break;
+				}
 				g->wait = WAIT_DISABLE;
 				GcodeResume(p);
 				return;
@@ -665,9 +971,16 @@ void GcodeLine(uint8_t p, char *line) {
 			case 107: {
 				// After the moves before it, like G4: a valve opens with the nozzle down, not on the way
 				float ch = 0, s = 255;
+				bool bad = false;
 				for (k = 1; k < n; k++) {
-					if (w[k].letter == 'P') ch = w[k].value;
-					if (w[k].letter == 'S') s = w[k].value;
+					if (w[k].letter != 'P' && w[k].letter != 'S') continue;
+					if (!w[k].has_value) bad = true;
+					else if (w[k].letter == 'P') ch = w[k].value;
+					else s = w[k].value;
+				}
+				if (bad) {
+					printf("Error:P and S need a value\n");
+					break;
 				}
 				if (ch < 0 || ch >= PWM_CHANNELS) {
 					printf("Error:P must be 0-%d\n", PWM_CHANNELS - 1);
@@ -692,6 +1005,7 @@ void GcodeLine(uint8_t p, char *line) {
 				StepAbort();
 				ProbeAbort();
 				PwmAllOff();
+				ClearCaptures(); // pending M240s were for moves that won't happen
 				halted = true;
 				// Anything waiting on any port is dropped
 				for (q = 0; q < CON_PORTS; q++) {
@@ -703,6 +1017,8 @@ void GcodeLine(uint8_t p, char *line) {
 						ConsoleOut(mask);
 					}
 				}
+				// This port's own command still owes its "ok" too
+				if (g->wait != WAIT_NONE) printf("Error:Emergency stop (M112)\nok\n");
 				g->wait = WAIT_NONE;
 				printf("Error:Emergency stop (M112), send M999 to resume\n");
 				break;
@@ -732,6 +1048,12 @@ void GcodeLine(uint8_t p, char *line) {
 					}
 				}
 				if (n == 1) ReportSettings(204);
+				break;
+			case 240:
+				CaptureCmd(g, w, n);
+				break;
+			case 241:
+				TriggerSetting(w, n);
 				break;
 			case 400:
 				g->wait = WAIT_IDLE;
@@ -795,13 +1117,15 @@ void GcodeLine(uint8_t p, char *line) {
 				break;
 			}
 			case 999:
-				if (halted) {
+				// A fault with no command since leaves halted false, the step generator is still stopped
+				if (halted || !StepRunning()) {
 					if (!TmcReady()) {
 						printf("Error:Driver fault still there, not resuming\n");
 						break;
 					}
 					StepRecover();
 					MotionSync();
+					ClearCaptures();
 					halted = false;
 					printf("echo:Resumed\n");
 				}

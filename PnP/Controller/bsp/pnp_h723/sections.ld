@@ -9,6 +9,7 @@
 ENTRY(Reset_Handler)
 
 _Min_Stack_Size = 0x2000;
+_Stack_Guard_Size = 256;	/* MPU no access region under the stack (platform/mpu.c) */
 
 _estack = ORIGIN(DTCMRAM) + LENGTH(DTCMRAM);
 
@@ -106,10 +107,14 @@ SECTIONS
 		. = ALIGN(4);
 	} >DTCMRAM
 
-	/* No heap: malloc is not used. end/_end provided for newlib's _sbrk symbol only. */
+	/* No heap reserved. end/_end is where newlib's _sbrk starts: printf %f (dtoa) mallocs a little.
+	 * The stack grows down from _estack through any free DTCM. The guard sits right above .noinit,
+	 * under _sbrk's start, so an overflow faults instead of quietly overwriting .bss. */
 	._user_stack (NOLOAD) :
 	{
-		. = ALIGN(8);
+		. = ALIGN(_Stack_Guard_Size);
+		__stack_guard__ = .;
+		. = . + _Stack_Guard_Size;
 		PROVIDE(end = .);
 		PROVIDE(_end = .);
 		. = . + _Min_Stack_Size;
@@ -136,3 +141,4 @@ SECTIONS
 
 ASSERT(__dma_buf_region_start__ == ORIGIN(RAM_DMA), "RAM_DMA must start at the MPU region base")
 ASSERT(ORIGIN(RAM_DMA) % LENGTH(RAM_DMA) == 0, "MPU region base must be size-aligned")
+ASSERT(__stack_guard__ % _Stack_Guard_Size == 0, "stack guard must be size-aligned")

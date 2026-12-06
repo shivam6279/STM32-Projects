@@ -20,11 +20,15 @@ static float Clamp(float d) {
 }
 
 void PwmSet(uint8_t ch, float duty) {
+	float was;
+
 	if (ch >= PWM_CHANNELS) return;
 	duty = Clamp(duty);
-	if (duty != PwmHwGet(ch)) changed_ms = Millis();
 	state[ch] = duty > 0 ? PWM_DUTY : PWM_OFF;
+	// Compared as written: 0.3 isn't a whole number of counts, so it never equals the read back value
+	was = PwmHwGet(ch);
 	PwmHwSet(ch, duty);
+	if (PwmHwGet(ch) != was) changed_ms = Millis();
 }
 
 float PwmGet(uint8_t ch) {

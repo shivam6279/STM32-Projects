@@ -1,7 +1,9 @@
 #include "pad.h"
 #include "board.h"
 #include "esp.h"
+#include "home.h"
 #include "jog.h"
+#include "probe.h"
 #include "pwm.h"
 #include "stepgen.h"
 #include "tmc.h"
@@ -68,12 +70,20 @@ static void Pneumatics() {
 	else PwmOff(PAD_PWM_VALVE1);
 }
 
-// Toggles on press. A button already held when the pad (re)appears doesn't count
+// What's really on: G-code, diags, M112 or a fault may have switched them since the pad did
+static void Sync() {
+	pump = PwmGet(PAD_PWM_PUMP) > 0;
+	valve[0] = PwmGet(PAD_PWM_VALVE0) > 0;
+	valve[1] = PwmGet(PAD_PWM_VALVE1) > 0;
+}
+
+// Toggles on press, from what's on now. A button already held when the pad (re)appears doesn't count
 static void Buttons(uint16_t b) {
 	uint16_t pressed = have_buttons ? b & ~last_buttons : 0;
 
 	last_buttons = b;
 	have_buttons = true;
+	if (pressed & (PAD_Y | PAD_LB | PAD_RB)) Sync();
 	if (pressed & PAD_LS) fast = !fast;
 	if (pressed & PAD_Y) pump = !pump;
 	if (pressed & PAD_LB) valve[0] = !valve[0];
@@ -116,8 +126,11 @@ static void Jog() {
 void PadTask() {
 	JogTask();
 	if (mode != PAD_MODE_JOG) return;
-	if (!JogActive()) {
-		mode = PAD_MODE_OFF; // stopped under us (fault / E-stop)
+	// Stopped under us (fault / E-stop / drivers off). After a stop the jog stays active until
+	// M999, so that alone isn't enough: the buttons would still switch the pump and valves
+	if (!JogActive() || !StepRunning() || (!BoardStepperEnabled() && !StepDry())) {
+		mode = PAD_MODE_OFF;
+		if (JogActive() && StepRunning()) JogStop();
 		Off();
 		return;
 	}
@@ -142,11 +155,11 @@ bool PadFast() {
 }
 
 bool PadPump() {
-	return pump;
+	return PwmGet(PAD_PWM_PUMP) > 0;
 }
 
 bool PadValve(uint8_t n) {
-	return n < 2 && valve[n];
+	return n < 2 && PwmGet(n ? PAD_PWM_VALVE1 : PAD_PWM_VALVE0) > 0;
 }
 
 bool PadSetMode(uint8_t m) {
@@ -168,6 +181,10 @@ bool PadSetMode(uint8_t m) {
 		printf("Still stopping from the last jog, try again\n");
 		return false;
 	}
+	if (HomeBusy() || ProbeBusy()) {
+		printf("Homing / probing, try again when it's done\n");
+		return false;
+	}
 	// Dry run: nothing reaches the pins, so it works without the drivers (no motor supply)
 	if (!BoardStepperEnabled() && !StepDry()) {
 		if (!TmcReady()) {
@@ -186,8 +203,11 @@ bool PadSetMode(uint8_t m) {
 		printf("Stopped, step recover first\n");
 		return false;
 	}
+	// Pneumatics stay as they are (a part held by the host isn't dropped), the buttons go on from there
 	armed = false;
-	Off();
+	fast = false;
+	have_buttons = false;
+	Sync();
 	mode = PAD_MODE_JOG;
 	return true;
 }

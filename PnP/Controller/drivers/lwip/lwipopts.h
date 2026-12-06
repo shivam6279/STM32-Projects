@@ -17,12 +17,13 @@
 #define LWIP_UDP				1
 #define LWIP_TCP				1
 #define TCP_MSS					1460
-#define TCP_WND					(4 * TCP_MSS)
+#define TCP_WND					(2 * TCP_MSS)	// <= the console's RX ring (net.c)
 #define TCP_SND_BUF				(4 * TCP_MSS)
 #define TCP_SND_QUEUELEN		(2 * TCP_SND_BUF / TCP_MSS)
 #define MEMP_NUM_TCP_PCB		4
 #define MEMP_NUM_TCP_PCB_LISTEN	2
 #define MEMP_NUM_TCP_SEG		(TCP_SND_QUEUELEN + 4)
+#define LWIP_TCP_KEEPALIVE		1		// console: a peer that vanished (cable, sleep) gets dropped
 #define LWIP_DHCP				0
 #define LWIP_AUTOIP				0
 #define LWIP_IGMP				0

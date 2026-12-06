@@ -67,9 +67,13 @@ uint32_t StepFillQueueFree(const StepGen *sg, uint32_t axis) {
 	return STEP_QUEUE_LEN - (a->head - a->tail);
 }
 
+// tail before active: the fill sets active, then moves tail. Read the other way round, a segment
+// starting between the two reads looks like nothing at all
 bool StepFillAxisIdle(const StepGen *sg, uint32_t axis) {
 	const StepAxis *a = &sg->axis[axis];
-	return !a->active && a->head == a->tail;
+	uint32_t tail = a->tail;
+	atomic_signal_fence(memory_order_seq_cst);
+	return a->head == tail && !*(volatile const bool *)&a->active;
 }
 
 // Time t in [lo, hi] where p(t) = target. p is increasing, p(lo) < target <= p(hi) (or just
@@ -174,6 +178,7 @@ void StepFillFlush(StepGen *sg) {
 		a->have_edge = false;
 		a->earliest = 0;
 		a->dir_wait = false;
+		a->dir_valid = false; // DIR writes may have been in the dropped words
 	}
 	sg->carry = 0;
 	sg->halted = 0;

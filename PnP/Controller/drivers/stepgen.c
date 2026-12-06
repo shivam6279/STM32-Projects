@@ -5,6 +5,7 @@
 #include "mpu.h"
 #include "resources.h"
 #include "stm32h7xx.h"
+#include "trigger.h"
 
 #include <string.h>
 
@@ -16,6 +17,7 @@
 
 _Static_assert(CLOCK_TIM_APB1_HZ % STEP_TICK_HZ == 0, "tick must divide timer clock");
 _Static_assert(STEP_ARR <= 0xFFFF, "TIM6 is 16 bit");
+_Static_assert((STEP_HALF & (STEP_HALF - 1)) == 0, "StepOutPos wraps the buffer index with a mask");
 
 #define ON_PORT_E(id) (PIN_##id##_PORT_IDX == 4)
 _Static_assert(ON_PORT_E(STEP1) && ON_PORT_E(STEP2) && ON_PORT_E(STEP3) && ON_PORT_E(STEP4)
@@ -46,6 +48,10 @@ static volatile bool running;
 static volatile uint8_t fault;
 static volatile uint32_t dry_sink DMA_BUF;	// DMA target in dry run, instead of GPIOE->BSRR (DMA can't reach DTCM)
 static volatile uint32_t isr_max;		// worst refill time, CPU cycles
+static uint64_t buf_base;				// tick in step_buf[0] when the DMA last started from the top
+static int64_t dry_pos[STEP_AXES];		// step positions when dry run went on, back when it goes off
+
+#define OUTPOS_GUARD	32	// timer clocks after an update before NDTR is trusted: the DMA write lands a little after it
 
 void StepInit() {
 	StepFillInit(&sg, step_masks, dir_masks, STEP_DIR_SETUP);
@@ -100,24 +106,94 @@ static void Restart(uint32_t target) {
 	StepStart();
 }
 
+// Output position with the DMA running, from the main loop (StepOutPos wants sg.tick to hold still)
+static uint64_t OutTick() {
+	uint32_t pm = __get_PRIMASK(), clk;
+	uint64_t tick;
+
+	__disable_irq();
+	StepOutPos(&tick, &clk);
+	__set_PRIMASK(pm);
+	return tick;
+}
+
+// Every axis idle AND its last steps out on the pins. Idle alone only means they're in the buffer,
+// up to 2 * STEP_HALF ticks before the DMA gets to them. Waits for that (<= ~1ms)
+static bool PlayedOut() {
+	uint64_t last = 0;
+	uint32_t i;
+
+	for (i = 0; i < STEP_AXES; i++) {
+		if (!StepAxisIdle(i)) return false;
+		if (sg.axis[i].has_edge && sg.axis[i].last_edge > last) last = sg.axis[i].last_edge;
+	}
+	last += 3; // STEP reset, maybe carried into the next fill
+	while (running) {
+		if (OutTick() >= last) return true;
+	}
+	return false;
+}
+
+// The DMA was stopped part way through the buffer: the words it never got to are taken back, so
+// the step counts and the DIR state match what reached the pins. Walks back from the newest word:
+// a DIR write there means the pin was the other way before it (DIR is only written on a change)
+static void TakeBack() {
+	uint32_t mask = 2 * STEP_HALF - 1, i, r, n, k, w, ax;
+
+	i = (2 * STEP_HALF - DMA1_Stream0->NDTR) & mask;	// next word the DMA would have written
+	r = (uint32_t)(sg.tick - buf_base) & mask;			// oldest word = one past the newest
+	n = 2 * STEP_HALF - ((i - r) & mask);				// words not written
+	for (ax = 0; ax < STEP_AXES; ax++) {
+		StepAxis *a = &sg.axis[ax];
+		uint32_t step = sg.step_mask[ax], hi = sg.dir_mask[ax], lo = sg.dir_mask[ax] << 16;
+		bool dir = a->dir, undo_dir = false;
+
+		for (k = 1; k <= n; k++) {
+			w = step_buf[(r - k) & mask];
+			if (w & step) {
+				a->position -= dir ? 1 : -1;
+				a->emitted--;
+			}
+			if (w & (hi | lo)) {
+				dir = !(w & hi);
+				undo_dir = true;
+			}
+		}
+		a->dir = dir;
+		if (undo_dir) a->dir_valid = false; // the first write may not have been a change: write it again
+	}
+}
+
 bool StepRunning() {
 	return running;
 }
 
 // After an abort or fault: whatever was queued is thrown away (the planner re-syncs from the
 // step positions), then the timer and DMA start again. Pins or dry run stay as they were.
+// The only way a fault gets cleared
 void StepRecover() {
 	if (running) return;
 	StepFillFlush(&sg);
+	fault = STEP_OK;
 	Restart(DMA1_Stream0->PAR);
 }
 
-// Point the DMA at the pins or at a dummy word. Only while idle: buffered words are dropped.
+// Point the DMA at the pins or at a dummy word. Only running (not stopped by a fault) and played
+// out. The step positions go back to where they were when dry run went on: nothing moved. The
+// planner has to MotionSync after
 bool StepDryRun(bool on) {
 	uint32_t i;
-	for (i = 0; i < STEP_AXES; i++) {
-		if (!StepAxisIdle(i)) return false;
+
+	if (!running || !PlayedOut()) return false;
+	if (on && !StepDry()) {
+		for (i = 0; i < STEP_AXES; i++) dry_pos[i] = sg.axis[i].position;
 	}
+	if (!on && StepDry()) {
+		for (i = 0; i < STEP_AXES; i++) sg.axis[i].position = dry_pos[i];
+	}
+	// DIR is only written when it changes. In dry run those writes went to the dummy word, so the pins
+	// can be the other way from what the fill thinks: the next segment of every axis writes DIR again
+	for (i = 0; i < STEP_AXES; i++) sg.axis[i].dir_valid = false;
 	Restart(on ? (uint32_t)&dry_sink : (uint32_t)&GPIOE->BSRR);
 	return true;
 }
@@ -135,16 +211,24 @@ void StepIsrReset() {
 }
 
 void StepStart() {
+	TrigStop(); // pulses were timed on the old run
 	// Fill both halves before the first request
+	buf_base = sg.tick;
 	StepFillWords(&sg, &step_buf[0], STEP_HALF);
 	StepFillWords(&sg, &step_buf[STEP_HALF], STEP_HALF);
 	__DSB();
 
-	fault = STEP_OK;	// explicit (re)start clears an old fault
-	running = true;
-	DMA1_Stream0->CR |= DMA_SxCR_EN;
-	TIM6->DIER = TIM_DIER_UDE;
-	TIM6->CR1 |= TIM_CR1_CEN;
+	// Not over a fault: StepRecover clears it. Interrupts off so a DIAG fault can't land between
+	// the check and running = true and get lost
+	uint32_t pm = __get_PRIMASK();
+	__disable_irq();
+	if (fault == STEP_OK) {
+		running = true;
+		DMA1_Stream0->CR |= DMA_SxCR_EN;
+		TIM6->DIER = TIM_DIER_UDE;
+		TIM6->CR1 |= TIM_CR1_CEN;
+	}
+	__set_PRIMASK(pm);
 }
 
 bool StepQueue(uint32_t axis, const StepSegment *seg) {
@@ -194,14 +278,22 @@ uint64_t StepCount(uint32_t axis) {
 // Flags first: the DMA interrupt can cut in while this runs (it's higher priority than the
 // DIAG pins) and must see we're stopped, not report its own fault on top
 static void Stop(uint8_t why, bool disable) {
+	uint32_t pm = __get_PRIMASK();
+	bool was;
+
+	__disable_irq(); // one Stop at a time: a DIAG fault can come in during an abort from main
+	was = running;
 	if (fault == STEP_OK) fault = why;
 	running = false;
+	TrigStop();
 	TIM6->CR1 &= ~TIM_CR1_CEN;
 	TIM6->DIER = 0;
 	if (disable) BoardStepperEnable(false);
 	DMA1_Stream0->CR &= ~DMA_SxCR_EN;
 	while (DMA1_Stream0->CR & DMA_SxCR_EN); // wait for the last transfer so nothing lands after the reset below
 	GPIOE->BSRR = STEP_ALL << 16;
+	if (was) TakeBack(); // once: NDTR stays put until the next start
+	__set_PRIMASK(pm);
 }
 
 void StepAbort() {
@@ -235,15 +327,11 @@ uint8_t StepHalted() {
 }
 
 // Settings save: while the flash is busy nothing runs from it, so the refill interrupt would miss
-// its deadline and stop everything with an underrun. Only with every axis idle: the buffers hold no
-// steps, so stopping the timer + DMA loses nothing. StepResume starts them again
+// its deadline and stop everything with an underrun. Only once every axis is idle and played out:
+// what's left in the buffers has no steps, so stopping the timer + DMA loses nothing. StepResume
+// starts them again
 bool StepPause() {
-	uint32_t i;
-
-	if (!running) return false;
-	for (i = 0; i < STEP_AXES; i++) {
-		if (!StepAxisIdle(i)) return false;
-	}
+	if (!running || !PlayedOut()) return false;
 	running = false;
 	TIM6->CR1 &= ~TIM_CR1_CEN;
 	TIM6->DIER = 0;
@@ -297,5 +385,28 @@ void DMA1_Stream0_IRQHandler() {
 	if (t0 > isr_max) isr_max = t0;
 
 	// DMA already got through the other half, so it's back in the one we just wrote
-	if (DMA1->LISR & next) Stop(STEP_FAULT_UNDERRUN, true);
+	if (DMA1->LISR & next) {
+		Stop(STEP_FAULT_UNDERRUN, true);
+		return;
+	}
+	TrigService();
+}
+
+// The buffer holds ticks [sg.tick - 2 * STEP_HALF, sg.tick), the oldest at index (sg.tick - buf_base) mod
+// its length. NDTR says which word the DMA writes next, TIM6's count how far it is to that write.
+// Read together: a TIM6 update between the reads (count went backwards) or one just before them
+// (the DMA may not have moved NDTR yet) and it's read again
+void StepOutPos(uint64_t *tick, uint32_t *clk) {
+	uint32_t c0, c1, n, i, r, k;
+
+	for (k = 0; k < 64; k++) {
+		c0 = TIM6->CNT;
+		n = DMA1_Stream0->NDTR;
+		c1 = TIM6->CNT;
+		if (c1 >= c0 && c0 >= OUTPOS_GUARD) break;
+	}
+	i = (2 * STEP_HALF - n) & (2 * STEP_HALF - 1);
+	r = (uint32_t)(sg.tick - buf_base) & (2 * STEP_HALF - 1);
+	*tick = sg.tick - 2 * STEP_HALF + ((i - r) & (2 * STEP_HALF - 1));
+	*clk = c0; // clocks since the last update: the write of *tick is STEP_ARR + 1 - c0 away
 }

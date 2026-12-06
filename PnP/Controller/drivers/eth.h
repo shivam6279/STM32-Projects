@@ -31,6 +31,7 @@ typedef struct {
 typedef struct {
 	uint32_t rx_frames, rx_errors, rx_overruns;
 	uint32_t tx_frames, tx_busy;
+	uint32_t dma_resets;	// fatal bus error recoveries
 } EthStats;
 
 #define ETH_OK					0

@@ -123,12 +123,14 @@ firmware(pnp_ctrl mem_app.ld
 	app/diags.c
 	app/gcode.c
 	app/motion.c
+	app/arc.c
 	app/scurve.c
 	app/jog.c
 	app/pad.c
 	app/home.c
 	app/probe.c
 	app/probe_detect.c
+	app/capture.c
 	app/settings.c
 	boot/flash.c
 	drivers/uart.c
@@ -139,6 +141,7 @@ firmware(pnp_ctrl mem_app.ld
 	drivers/adc.c
 	drivers/stepgen.c
 	drivers/stepgen_fill.c
+	drivers/trigger.c
 	drivers/tmc.c
 	drivers/i2c.c
 	drivers/ioexp.c

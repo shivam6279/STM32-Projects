@@ -117,6 +117,7 @@ uint8_t TmcRead(uint8_t drv, uint8_t reg, uint32_t *val);
 uint8_t TmcWrite(uint8_t drv, uint8_t reg, uint32_t val);
 uint8_t TmcSetup(uint8_t drv);			// write tmc_config[drv] and check it landed
 bool TmcReady();						// every driver not ignored: set up, no fault. Before enabling
+uint32_t TmcGlitches(uint8_t drv);		// DIAG edges that were gone by the interrupt (not faults)
 uint8_t TmcDiagPins();					// DIAG levels, bit n = driver n
 uint8_t TmcIgnored();
 void TmcIgnore(uint8_t mask);			// drivers left out of the checks (no motor fitted / known bad)

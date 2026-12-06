@@ -8,7 +8,7 @@
 // Reply: 'K' (+ data) or 'E' + error code. Bad packet = resend it, E/W/V can be repeated
 //
 //   'I'                     -> K + "PNPB" + version u16 + app base u32 + app size u32
-//   'E'  sector u32         erase app sector 1-3
+//   'E'  sector u32         erase app sector 1-2, or 3 (settings)
 //   'W'  offset u32 + data  write, multiples of 32
 //   'V'  size u32 + crc32   check the CRC, write the info word + vector table
 //   'R'                     run the app

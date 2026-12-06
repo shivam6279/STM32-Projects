@@ -5,6 +5,7 @@
 #include "board.h"
 #include "boot.h"
 #include "buttons.h"
+#include "capture.h"
 #include "clock.h"
 #include "console.h"
 #include "esp.h"
@@ -20,6 +21,7 @@
 #include "settings.h"
 #include "stepgen.h"
 #include "tmc.h"
+#include "trigger.h"
 #include "uart.h"
 #include "usb.h"
 
@@ -56,6 +58,7 @@ int main(void) {
 
 	BootInit(); // vector table is at APP_BASE, not 0x08000000
 	BoardStepperSafe(); // the bootloader did it too, this covers an older one
+	BoardCoilsSafe();
 
 	ClockInit();
 	MpuInit();
@@ -66,6 +69,7 @@ int main(void) {
 	ButtonsInit();
 
 	StepInit();
+	TrigInit(); // camera triggers, timed off the step generator
 	StepStart();
 	TmcInit(); // driver UARTs, both banks
 	MotionInit();
@@ -90,6 +94,7 @@ int main(void) {
 		ProbeTask(); // G38.2 / G38.3: vacuum probe
 		TmcTask(); // driver setup at boot, DIAG faults
 		PwmTask(); // coil strike -> hold
+		CaptureTask(); // [CAP:..] reports of camera triggers
 
 #ifdef STEPGEN_SELFTEST
 		TestFeed();
@@ -103,4 +108,15 @@ int main(void) {
 #endif
 		__WFI();
 	}
+}
+
+// Any fault (the stack guard included) ends up here. Steps stop and the drivers and coils go safe
+// before anything else, then a reset brings it back up with the drivers off, like a power on. Only
+// registers: the stack may be what broke
+void HardFault_Handler() {
+	TIM6->CR1 = 0;
+	DMA1_Stream0->CR &= ~DMA_SxCR_EN;
+	BoardStepperSafe();
+	BoardCoilsSafe();
+	NVIC_SystemReset();
 }

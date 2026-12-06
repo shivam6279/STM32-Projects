@@ -3,6 +3,8 @@
 #include "irq_prio.h"
 #include "stm32h7xx.h"
 
+#include <stdatomic.h>
+
 #define TX_LEN 2048	// power of 2
 #define RX_LEN 256	// power of 2
 #define WRITE_TIMEOUT_MS 50
@@ -37,6 +39,7 @@ uint32_t UartWrite(const char *buf, uint32_t len) {
 			if (Millis() - t > WRITE_TIMEOUT_MS) return i;
 		}
 		tx_buf[tx_head & (TX_LEN - 1)] = buf[i];
+		atomic_thread_fence(memory_order_release);
 		tx_head++;
 		USART1->CR1 |= USART_CR1_TXEIE_TXFNFIE;
 	}
@@ -46,7 +49,9 @@ uint32_t UartWrite(const char *buf, uint32_t len) {
 int UartReadChar() {
 	char c;
 	if (rx_head == rx_tail) return -1;
+	atomic_thread_fence(memory_order_acquire);
 	c = rx_buf[rx_tail & (RX_LEN - 1)];
+	atomic_thread_fence(memory_order_release);
 	rx_tail++;
 	return c;
 }
@@ -62,12 +67,14 @@ void USART1_IRQHandler() {
 		char c = USART1->RDR;
 		if (rx_head - rx_tail < RX_LEN) { // drop if full
 			rx_buf[rx_head & (RX_LEN - 1)] = c;
+			atomic_thread_fence(memory_order_release);
 			rx_head++;
 		}
 	}
 
 	if ((USART1->CR1 & USART_CR1_TXEIE_TXFNFIE) && (isr & USART_ISR_TXE_TXFNF)) {
 		if (tx_head != tx_tail) {
+			atomic_thread_fence(memory_order_acquire);
 			USART1->TDR = tx_buf[tx_tail & (TX_LEN - 1)];
 			tx_tail++;
 		} else {
